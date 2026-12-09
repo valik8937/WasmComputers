@@ -1,29 +1,45 @@
+# Minecraft Mod (NeoForge 1.20.1)
 
-Installation information
-=======
+Робоча заготовка мода для **NeoForge 47.1.106** на **Minecraft 1.20.1** (мова Java 17).
 
-This template repository can be directly cloned to get you started with a new
-mod. Simply create a new repository cloned from this one, by following the
-instructions provided by [GitHub](https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-repository-from-a-template).
+Проєкт зібрано на базі офіційного MDK NeoForge, але з NeoGradle 7 — офіційним
+інструментарієм для цієї версії Minecraft/NeoForge.
 
-Once you have your clone, simply open the repository in the IDE of your choice. The usual recommendation for an IDE is either IntelliJ IDEA or Eclipse.
+## Вимоги
 
-If at any point you are missing libraries in your IDE, or you've run into problems you can
-run `gradlew --refresh-dependencies` to refresh the local cache. `gradlew clean` to reset everything 
-{this does not affect your code} and then start the process again.
+- JDK 17 для компіляції (Gradle сам завантажить його за допомогою toolchain-резолвера).
+- Gradle wrapper уже входить у проєкт (`./gradlew`).
 
-Mapping Names:
-============
-The MDK is configured to use the official mapping names from Mojang for methods and fields 
-in the Minecraft codebase. These names are covered by a specific license. All modders should be aware of this
-license. For the latest license text, refer to the mapping file itself, or the reference copy here:
-https://github.com/NeoForged/NeoForm/blob/main/Mojang.md
+## Основні команди
 
-MDG Legacy:
-==========
-This template uses [ModDevGradle Legacy](https://github.com/neoforged/ModDevGradle). Documentation can be found [here](https://github.com/neoforged/ModDevGradle/blob/main/LEGACY.md).
+```bash
+./gradlew build          # зібрати мод (jar у build/libs/)
+./gradlew runClient      # запустити клієнт з модом
+./gradlew runServer      # запустити сервер з модом
+./gradlew runData        # згенерувати ресурси/дані
+./gradlew runGameTestServer  # запустити gametests
+./gradlew --refresh-dependencies  # оновити кеш залежностей
+./gradlew clean          # очистити результати збірки
+```
 
-Additional Resources: 
-==========
-Community Documentation: https://docs.neoforged.net/  
-NeoForged Discord: https://discord.neoforged.net/
+## Структура
+
+- `src/main/java/com/example/examplemod/` — код мода (`ExampleMod.java`, `Config.java`).
+- `src/main/resources/` — ресурси мода.
+- `src/main/templates/` — шаблони `mods.toml` та `pack.mcmeta`, які заповнюються з `gradle.properties`.
+- `src/generated/resources/` — згенеровані ресурси (data generation).
+- `gradle.properties` — версії NeoForge/Minecraft та метадані мода (id, назва, автори, версія).
+
+## Перейменування заготовки
+
+Шаблон зараз використовує `examplemod` / `com.example.examplemod`. Щоб почати свій мод,
+замініть:
+
+1. `mod_id`, `mod_name`, `mod_group_id` тощо в `gradle.properties`.
+2. Пакет і клас у `src/main/java/`.
+3. `MODID` у `ExampleMod.java` та `assets/<mod_id>/` у ресурсах.
+
+## Документація
+
+- NeoForge: https://docs.neoforged.net/
+- NeoGradle: https://github.com/neoforged/NeoGradle
