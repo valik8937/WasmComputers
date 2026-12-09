@@ -44,6 +44,15 @@ dependencies {
     // NeoForge for 1.20.1 is published under the Forge artifact coordinates.
     implementation "net.neoforged:forge:${project.minecraft_version}-${project.forge_version}"
 
+    // WebAssembly runtime (pure Java, no native libraries needed).
+    implementation "com.dylibso.chicory:runtime:${project.chicory_version}"
+    implementation "com.dylibso.chicory:log:${project.chicory_version}"
+    implementation "com.dylibso.chicory:wabt:${project.chicory_version}"
+    implementation "com.dylibso.chicory:wasi:${project.chicory_version}"
+
+    testImplementation "org.junit.jupiter:junit-jupiter:5.10.2"
+    testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+
     // If you wish to declare dependencies against mods, make sure to use the 'mod*' configurations so that they're remapped.
     // See https://github.com/neoforged/NeoGradle/blob/NG_7.0/README.md for more information.
     //
@@ -160,6 +169,10 @@ publishing {
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8' // Use the UTF-8 charset for Java compilation
+}
+
+tasks.named('test', Test) {
+    useJUnitPlatform()
 }
 
 // IDEA no longer automatically downloads sources/javadoc jars for dependencies, so we need to explicitly enable the behavior.

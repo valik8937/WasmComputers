@@ -1,5 +1,6 @@
 package com.example.examplemod;
 
+import com.example.examplemod.item.WasmComputerItem;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.registries.Registries;
@@ -53,6 +54,9 @@ public class ExampleMod
     public static final RegistryObject<Item> EXAMPLE_ITEM = ITEMS.register("example_item", () -> new Item(new Item.Properties().food(new FoodProperties.Builder()
             .alwaysEat().nutrition(1).saturationMod(2f).build())));
 
+    // Opens the in-game WebAssembly test screen when used.
+    public static final RegistryObject<Item> WASM_COMPUTER = ITEMS.register("wasm_computer", () -> new WasmComputerItem(new Item.Properties()));
+
     // Creates a creative tab with the id "examplemod:example_tab" for the example item, that is placed after the combat tab
     public static final RegistryObject<CreativeModeTab> EXAMPLE_TAB = CREATIVE_MODE_TABS.register("example_tab", () -> CreativeModeTab.builder()
             .withTabsBefore(CreativeModeTabs.COMBAT)
@@ -103,6 +107,9 @@ public class ExampleMod
     {
         if (event.getTabKey() == CreativeModeTabs.BUILDING_BLOCKS)
             event.accept(EXAMPLE_BLOCK_ITEM);
+
+        if (event.getTabKey() == CreativeModeTabs.TOOLS_AND_UTILITIES)
+            event.accept(WASM_COMPUTER);
     }
 
     // You can use SubscribeEvent and let the Event Bus discover methods to call

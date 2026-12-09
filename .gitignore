@@ -17,6 +17,9 @@ out
 build
 .gradle
 
+# symlink to build/libs
+/dist
+
 # other
 eclipse
 run
