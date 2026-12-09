@@ -117,10 +117,14 @@ obfuscation {
 
 dependencies {
     // WebAssembly runtime (pure Java, no native libraries needed).
-    implementation "com.dylibso.chicory:runtime:${project.chicory_version}"
-    implementation "com.dylibso.chicory:log:${project.chicory_version}"
-    implementation "com.dylibso.chicory:wabt:${project.chicory_version}"
-    implementation "com.dylibso.chicory:wasi:${project.chicory_version}"
+    // These libraries are bundled into the mod jar via Jar-in-Jar so they are
+    // available in the game, not just in the Gradle development workspace.
+    jarJar(implementation("com.dylibso.chicory:runtime:${project.chicory_version}"))
+    jarJar(implementation("com.dylibso.chicory:wasm:${project.chicory_version}"))
+    jarJar(implementation("com.dylibso.chicory:log:${project.chicory_version}"))
+    jarJar(implementation("com.dylibso.chicory:wabt:${project.chicory_version}"))
+    jarJar(implementation("com.dylibso.chicory:wasi:${project.chicory_version}"))
+    jarJar(implementation("io.roastedroot:zerofs:${project.zerofs_version}"))
 
     testImplementation "org.junit.jupiter:junit-jupiter:5.10.2"
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
