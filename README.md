@@ -3,8 +3,8 @@
 Мод для **NeoForge 47.1.106** на **Minecraft 1.20.1** (мова Java 17) з вбудованим
 тестовим комп'ютером для запуску WebAssembly.
 
-Проєкт зібрано на базі офіційного MDK NeoForge, але з NeoGradle 7 — офіційним
-інструментарієм для цієї версії Minecraft/NeoForge.
+Проєкт зібрано на базі офіційного MDK NeoForge з ModDevGradle Legacy (MDG) —
+інструментарієм, який підтримує NeoForge 1.20.1 і реобфускує jar для продакшн-рантайму.
 
 ## Вимоги
 
@@ -31,6 +31,8 @@
 - `src/generated/resources/` — згенеровані ресурси (data generation).
 - `gradle.properties` — версії NeoForge/Minecraft та метадані мода (id, назва, автори, версія).
 
+Готовий для гри jar лежить у `build/libs/` (він реобфускований у SRG), а dev-версія — у `build/devlibs/`.
+
 ## Назва та версія
 
 Поточні значення: mod id `wasmtest`, назва `WASM Test`, версія `0.1.0`, пакет `com.example.wasmtest`.
@@ -55,4 +57,4 @@
 ## Документація
 
 - NeoForge: https://docs.neoforged.net/
-- NeoGradle: https://github.com/neoforged/NeoGradle
+- ModDevGradle: https://github.com/neoforged/ModDevGradle
