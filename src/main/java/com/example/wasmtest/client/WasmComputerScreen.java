@@ -1,6 +1,6 @@
-package com.example.examplemod.client;
+package com.example.wasmtest.client;
 
-import com.example.examplemod.wasm.WasmRunner;
+import com.example.wasmtest.wasm.WasmRunner;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
@@ -17,7 +17,7 @@ import java.util.concurrent.Future;
  * Simple in-game WebAssembly playground: paste WAT, press Run, read the result.
  */
 public class WasmComputerScreen extends Screen {
-    private static final Component TITLE = Component.translatable("gui.examplemod.wasm_computer.title");
+    private static final Component TITLE = Component.translatable("gui.wasmtest.wasm_computer.title");
     private static final String SAMPLE = """
             (module
               (func (export "run") (result i32)

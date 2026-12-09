@@ -1,4 +1,4 @@
-package com.example.examplemod.wasm;
+package com.example.wasmtest.wasm;
 
 import org.junit.jupiter.api.Test;
 

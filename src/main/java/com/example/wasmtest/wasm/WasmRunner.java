@@ -1,4 +1,4 @@
-package com.example.examplemod.wasm;
+package com.example.wasmtest.wasm;
 
 import com.dylibso.chicory.runtime.ExportFunction;
 import com.dylibso.chicory.runtime.Instance;

@@ -1,6 +1,6 @@
 {
   "parent": "minecraft:item/generated",
   "textures": {
-    "layer0": "examplemod:item/wasm_computer"
+    "layer0": "wasmtest:item/wasm_computer"
   }
 }

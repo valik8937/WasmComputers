@@ -1,6 +1,6 @@
-package com.example.examplemod.item;
+package com.example.wasmtest.item;
 
-import com.example.examplemod.client.WasmComputerScreen;
+import com.example.wasmtest.client.WasmComputerScreen;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResultHolder;
 import net.minecraft.world.entity.player.Player;

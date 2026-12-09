@@ -1,0 +1,7 @@
+{
+  "itemGroup.wasmtest": "WASM Test Tab",
+  "block.wasmtest.example_block": "Example Block",
+  "item.wasmtest.example_item": "Example Item",
+  "item.wasmtest.wasm_computer": "WASM Computer",
+  "gui.wasmtest.wasm_computer.title": "WASM Test Computer"
+}
