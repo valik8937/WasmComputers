@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " R ",
+    "CWC",
+    " R "
+  ],
+  "key": {
+    "R": {
+      "item": "minecraft:redstone"
+    },
+    "C": {
+      "item": "wasmtest:copper_wire"
+    },
+    "W": {
+      "item": "wasmtest:silicon_wafer"
+    }
+  },
+  "result": {
+    "item": "wasmtest:compute_t1",
+    "count": 4
+  }
+}

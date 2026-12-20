@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " L ",
+    "CWC",
+    " L "
+  ],
+  "key": {
+    "L": {
+      "item": "minecraft:lapis_lazuli"
+    },
+    "C": {
+      "item": "wasmtest:copper_wire"
+    },
+    "W": {
+      "item": "wasmtest:silicon_wafer"
+    }
+  },
+  "result": {
+    "item": "wasmtest:memory_t1",
+    "count": 4
+  }
+}

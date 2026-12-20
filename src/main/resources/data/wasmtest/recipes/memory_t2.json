@@ -1,0 +1,26 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " G ",
+    "LWL",
+    " K "
+  ],
+  "key": {
+    "G": {
+      "item": "wasmtest:gold_plate"
+    },
+    "L": {
+      "item": "minecraft:lapis_lazuli"
+    },
+    "W": {
+      "item": "wasmtest:silicon_wafer"
+    },
+    "K": {
+      "item": "minecraft:comparator"
+    }
+  },
+  "result": {
+    "item": "wasmtest:memory_t2",
+    "count": 2
+  }
+}

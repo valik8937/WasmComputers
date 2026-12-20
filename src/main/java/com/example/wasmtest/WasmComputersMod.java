@@ -67,9 +67,18 @@ public class WasmComputersMod {
     public static final RegistryObject<Item> SILICON_WAFER = ITEMS.register("silicon_wafer", () -> new MaterialItem("silicon_wafer", new Item.Properties()));
     public static final RegistryObject<Item> HARDWARE_PARTS = ITEMS.register("hardware_parts", () -> new MaterialItem("hardware_parts", new Item.Properties()));
     public static final RegistryObject<Item> GOLD_FOIL = ITEMS.register("gold_foil", () -> new MaterialItem("gold_foil", new Item.Properties()));
+    public static final RegistryObject<Item> GOLD_PLATE = ITEMS.register("gold_plate", () -> new MaterialItem("gold_plate", new Item.Properties()));
+    public static final RegistryObject<Item> DIAMOND_NUGGET = ITEMS.register("diamond_nugget", () -> new MaterialItem("diamond_nugget", new Item.Properties()));
     public static final RegistryObject<Item> COPPER_WIRE = ITEMS.register("copper_wire", () -> new MaterialItem("copper_wire", new Item.Properties()));
     public static final RegistryObject<Item> RAW_CIRCUIT_BOARD = ITEMS.register("raw_circuit_board", () -> new MaterialItem("raw_circuit_board", new Item.Properties()));
     public static final RegistryObject<Item> CIRCUIT_BOARD = ITEMS.register("circuit_board", () -> new MaterialItem("circuit_board", new Item.Properties()));
+    // Tiered DIP chips crafted around a silicon wafer
+    public static final RegistryObject<Item> COMPUTE_T1 = ITEMS.register("compute_t1", () -> new MaterialItem("compute_t1", new Item.Properties()));
+    public static final RegistryObject<Item> COMPUTE_T2 = ITEMS.register("compute_t2", () -> new MaterialItem("compute_t2", new Item.Properties()));
+    public static final RegistryObject<Item> COMPUTE_T3 = ITEMS.register("compute_t3", () -> new MaterialItem("compute_t3", new Item.Properties()));
+    public static final RegistryObject<Item> MEMORY_T1 = ITEMS.register("memory_t1", () -> new MaterialItem("memory_t1", new Item.Properties()));
+    public static final RegistryObject<Item> MEMORY_T2 = ITEMS.register("memory_t2", () -> new MaterialItem("memory_t2", new Item.Properties()));
+    public static final RegistryObject<Item> MEMORY_T3 = ITEMS.register("memory_t3", () -> new MaterialItem("memory_t3", new Item.Properties()));
 
     // Blocks + block items
     public static final RegistryObject<Block> COMPUTER_CASE = BLOCKS.register("computer_case", () -> new ComputerCaseBlock(
@@ -117,9 +126,17 @@ public class WasmComputersMod {
                 output.accept(SILICON_WAFER.get());
                 output.accept(HARDWARE_PARTS.get());
                 output.accept(GOLD_FOIL.get());
+                output.accept(GOLD_PLATE.get());
+                output.accept(DIAMOND_NUGGET.get());
                 output.accept(COPPER_WIRE.get());
                 output.accept(RAW_CIRCUIT_BOARD.get());
                 output.accept(CIRCUIT_BOARD.get());
+                output.accept(COMPUTE_T1.get());
+                output.accept(COMPUTE_T2.get());
+                output.accept(COMPUTE_T3.get());
+                output.accept(MEMORY_T1.get());
+                output.accept(MEMORY_T2.get());
+                output.accept(MEMORY_T3.get());
                     })
             .build());
 

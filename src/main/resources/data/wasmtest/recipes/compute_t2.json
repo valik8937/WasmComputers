@@ -1,0 +1,29 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "RGR",
+    "QWQ",
+    "RCR"
+  ],
+  "key": {
+    "R": {
+      "item": "minecraft:redstone"
+    },
+    "G": {
+      "item": "wasmtest:gold_plate"
+    },
+    "Q": {
+      "item": "minecraft:quartz"
+    },
+    "W": {
+      "item": "wasmtest:silicon_wafer"
+    },
+    "C": {
+      "item": "wasmtest:copper_wire"
+    }
+  },
+  "result": {
+    "item": "wasmtest:compute_t2",
+    "count": 2
+  }
+}

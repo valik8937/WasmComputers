@@ -1,0 +1,29 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "RAR",
+    "DWD",
+    "RGR"
+  ],
+  "key": {
+    "R": {
+      "item": "minecraft:redstone"
+    },
+    "A": {
+      "item": "minecraft:amethyst_shard"
+    },
+    "D": {
+      "item": "wasmtest:diamond_nugget"
+    },
+    "W": {
+      "item": "wasmtest:silicon_wafer"
+    },
+    "G": {
+      "item": "wasmtest:gold_plate"
+    }
+  },
+  "result": {
+    "item": "wasmtest:compute_t3",
+    "count": 1
+  }
+}
