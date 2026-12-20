@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "north": "wasmtest:block/monitor_front",
+    "east": "wasmtest:block/monitor_side",
+    "west": "wasmtest:block/monitor_side",
+    "south": "wasmtest:block/monitor_back",
+    "up": "wasmtest:block/monitor_top",
+    "down": "wasmtest:block/monitor_bottom",
+    "particle": "wasmtest:block/monitor_front"
+  }
+}

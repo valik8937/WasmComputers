@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "north": "wasmtest:block/computer_case_front",
+    "east": "wasmtest:block/computer_case_side",
+    "west": "wasmtest:block/computer_case_side",
+    "south": "wasmtest:block/computer_case_back",
+    "up": "wasmtest:block/computer_case_top",
+    "down": "wasmtest:block/computer_case_bottom",
+    "particle": "wasmtest:block/computer_case_front"
+  }
+}

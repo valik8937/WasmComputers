@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:smelting",
+  "ingredient": {
+    "item": "wasmtest:raw_circuit_board"
+  },
+  "result": {
+    "item": "wasmtest:circuit_board"
+  },
+  "experience": 0.25,
+  "cookingtime": 200
+}

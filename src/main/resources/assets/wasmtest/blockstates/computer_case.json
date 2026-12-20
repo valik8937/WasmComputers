@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "facing=north": {
+      "model": "wasmtest:block/computer_case"
+    },
+    "facing=east": {
+      "model": "wasmtest:block/computer_case",
+      "y": 90
+    },
+    "facing=south": {
+      "model": "wasmtest:block/computer_case",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "wasmtest:block/computer_case",
+      "y": 270
+    }
+  }
+}

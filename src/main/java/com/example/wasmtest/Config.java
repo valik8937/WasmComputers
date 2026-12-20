@@ -1,63 +1,82 @@
 package com.example.wasmtest;
 
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.ResourceLocation;
-import net.minecraft.world.item.Item;
 import net.minecraftforge.common.ForgeConfigSpec;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.event.config.ModConfigEvent;
 
-import java.util.List;
-import java.util.Set;
-import java.util.stream.Collectors;
+/**
+ * Server-side resource limits for computer hardware and the embedded WebAssembly runtime.
+ *
+ * <p>The effective values live in {@link ServerLimits} so pure-Java code and unit tests do
+ * not need Forge classes on the classpath. Forge updates {@link ServerLimits} whenever the
+ * server config is loaded or reloaded.</p>
+ */
+@Mod.EventBusSubscriber(modid = WasmComputersMod.MODID, bus = Mod.EventBusSubscriber.Bus.MOD)
+public final class Config {
+    public static final int DEFAULT_MAX_RAM_MIB = ServerLimits.DEFAULT_MAX_RAM_MIB;
+    public static final int DEFAULT_MAX_DISK_SIZE_MIB = ServerLimits.DEFAULT_MAX_DISK_SIZE_MIB;
+    public static final int MAX_RAM_LIMIT_MIB = ServerLimits.MAX_RAM_LIMIT_MIB;
+    public static final int MAX_DISK_LIMIT_MIB = ServerLimits.MAX_DISK_LIMIT_MIB;
 
-// An example config class. This is not required, but it's a good idea to have one to keep your config organized.
-// Demonstrates how to use Forge's config APIs
-@Mod.EventBusSubscriber(modid = WasmTestMod.MODID, bus = Mod.EventBusSubscriber.Bus.MOD)
-public class Config
-{
     private static final ForgeConfigSpec.Builder BUILDER = new ForgeConfigSpec.Builder();
 
-    private static final ForgeConfigSpec.BooleanValue LOG_DIRT_BLOCK = BUILDER
-            .comment("Whether to log the dirt block on common setup")
-            .define("logDirtBlock", true);
+    private static final ForgeConfigSpec.IntValue MAX_RAM = BUILDER
+            .comment("Maximum total RAM (in MiB) a computer may expose to WebAssembly memory.grow, even if more RAM sticks are installed.")
+            .defineInRange("maxRam", DEFAULT_MAX_RAM_MIB, 1, MAX_RAM_LIMIT_MIB);
 
-    private static final ForgeConfigSpec.IntValue MAGIC_NUMBER = BUILDER
-            .comment("A magic number")
-            .defineInRange("magicNumber", 42, 0, Integer.MAX_VALUE);
+    private static final ForgeConfigSpec.IntValue MAX_DISK_SIZE = BUILDER
+            .comment("Maximum capacity (in MiB) of any single storage drive. Larger nominal drives are capped to this value.")
+            .defineInRange("maxDiskSize", DEFAULT_MAX_DISK_SIZE_MIB, 1, MAX_DISK_LIMIT_MIB);
 
-    public static final ForgeConfigSpec.ConfigValue<String> MAGIC_NUMBER_INTRODUCTION = BUILDER
-            .comment("What you want the introduction message to be for the magic number")
-            .define("magicNumberIntroduction", "The magic number is... ");
+    private static final ForgeConfigSpec.BooleanValue ENABLE_INTERNET_CARD = BUILDER
+            .comment("Allows computers with an internet card peripheral to reach the host network. Off by default; the card is not implemented yet and SSRF/private addresses stay blocked when enabled.")
+            .define("enableInternetCard", ServerLimits.DEFAULT_INTERNET_CARD_ENABLED);
 
-    // a list of strings that are treated as resource locations for items
-    private static final ForgeConfigSpec.ConfigValue<List<? extends String>> ITEM_STRINGS = BUILDER
-            .comment("A list of items to log on common setup.")
-            .defineListAllowEmpty("items", List.of("minecraft:iron_ingot"), Config::validateItemName);
+    private static final ForgeConfigSpec.IntValue HTTP_MAX_RESPONSE_BODY = BUILDER
+            .comment("Maximum HTTP response body size (bytes) an internet card may download per request.")
+            .defineInRange("httpMaxResponseBodyBytes",
+                    (int) ServerLimits.DEFAULT_HTTP_MAX_RESPONSE_BODY_BYTES,
+                    (int) ServerLimits.MIN_HTTP_MAX_RESPONSE_BODY_BYTES,
+                    (int) ServerLimits.MAX_HTTP_MAX_RESPONSE_BODY_BYTES);
 
-    static final ForgeConfigSpec SPEC = BUILDER.build();
+    private static final ForgeConfigSpec.IntValue HTTP_TIMEOUT_MILLIS = BUILDER
+            .comment("HTTP timeout budget (milliseconds) for internet card requests.")
+            .defineInRange("httpTimeoutMillis",
+                    (int) ServerLimits.DEFAULT_HTTP_TIMEOUT_MILLIS,
+                    (int) ServerLimits.MIN_HTTP_TIMEOUT_MILLIS,
+                    (int) ServerLimits.MAX_HTTP_TIMEOUT_MILLIS);
 
-    public static boolean logDirtBlock;
-    public static int magicNumber;
-    public static String magicNumberIntroduction;
-    public static Set<Item> items;
+    private static final ForgeConfigSpec.IntValue HTTP_RATE_PER_MINUTE = BUILDER
+            .comment("Maximum HTTP requests per minute per computer for internet cards.")
+            .defineInRange("httpRateLimitPerMinute", ServerLimits.DEFAULT_HTTP_RATE_PER_MINUTE,
+                    ServerLimits.MIN_HTTP_RATE_PER_MINUTE, ServerLimits.MAX_HTTP_RATE_PER_MINUTE);
 
-    private static boolean validateItemName(final Object obj)
-    {
-        return obj instanceof String itemName && BuiltInRegistries.ITEM.containsKey(new ResourceLocation(itemName));
+    public static final ForgeConfigSpec SPEC = BUILDER.build();
+
+    private Config() {
+    }
+
+    public static long maxRamBytes() {
+        return ServerLimits.maxRamBytes();
+    }
+
+    public static long maxDiskSizeBytes() {
+        return ServerLimits.maxDiskSizeBytes();
     }
 
     @SubscribeEvent
-    static void onLoad(final ModConfigEvent event)
-    {
-        logDirtBlock = LOG_DIRT_BLOCK.get();
-        magicNumber = MAGIC_NUMBER.get();
-        magicNumberIntroduction = MAGIC_NUMBER_INTRODUCTION.get();
-
-        // convert the list of strings into a set of items
-        items = ITEM_STRINGS.get().stream()
-                .map(itemName -> BuiltInRegistries.ITEM.get(new ResourceLocation(itemName)))
-                .collect(Collectors.toSet());
+    static void onLoad(final ModConfigEvent event) {
+        if (event.getConfig().getSpec() != SPEC) {
+            return;
+        }
+        try {
+            ServerLimits.apply(MAX_RAM.get(), MAX_DISK_SIZE.get());
+            ServerLimits.setInternetCardEnabled(ENABLE_INTERNET_CARD.get());
+            ServerLimits.setHttpLimits(HTTP_MAX_RESPONSE_BODY.get(), HTTP_TIMEOUT_MILLIS.get(),
+                    HTTP_RATE_PER_MINUTE.get());
+        } catch (IllegalStateException ignored) {
+            // Config not loaded yet; keep the safe defaults.
+        }
     }
 }

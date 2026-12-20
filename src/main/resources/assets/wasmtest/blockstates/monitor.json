@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "facing=north": {
+      "model": "wasmtest:block/monitor"
+    },
+    "facing=east": {
+      "model": "wasmtest:block/monitor",
+      "y": 90
+    },
+    "facing=south": {
+      "model": "wasmtest:block/monitor",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "wasmtest:block/monitor",
+      "y": 270
+    }
+  }
+}

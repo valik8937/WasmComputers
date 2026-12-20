@@ -1,0 +1,7 @@
+{
+  "replace": false,
+  "values": [
+    "wasmtest:computer_case",
+    "wasmtest:monitor"
+  ]
+}
