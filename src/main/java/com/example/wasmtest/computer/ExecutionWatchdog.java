@@ -104,6 +104,22 @@ public final class ExecutionWatchdog implements AutoCloseable {
         }
     }
 
+    /**
+     * Resumes the process CPU timer without draining the accumulated budget. Used while a
+     * parent waits for a child {@code sys_exec}: blocking time is not charged, but spawning a
+     * child cannot be used to wipe the parent's remaining spin budget.
+     */
+    public void resumeKeepingBudget(RunGuard guard) {
+        synchronized (lock) {
+            State state = states.get(guard);
+            if (state == null || !state.paused) {
+                return;
+            }
+            state.activeSinceNanos = System.nanoTime();
+            state.paused = false;
+        }
+    }
+
     public boolean isPaused(RunGuard guard) {
         synchronized (lock) {
             State state = states.get(guard);

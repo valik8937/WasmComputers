@@ -22,14 +22,14 @@ class ExecutionSessionTest {
             assertTrue(first >= 0);
             assertTrue(second >= first, first + " -> " + second);
 
-            assertEquals(0, session.requestPower(AbiV2.POWER_REBOOT));
-            assertEquals(AbiV2.POWER_REBOOT, powerCommand.get());
-            assertEquals(0, session.requestPower(AbiV2.POWER_SHUTDOWN));
-            assertEquals(AbiV2.POWER_SHUTDOWN, powerCommand.get());
-            assertEquals(AbiV2.EINVAL, session.requestPower(2));
+            assertEquals(0, session.requestPower(HostAbi.POWER_REBOOT));
+            assertEquals(HostAbi.POWER_REBOOT, powerCommand.get());
+            assertEquals(0, session.requestPower(HostAbi.POWER_SHUTDOWN));
+            assertEquals(HostAbi.POWER_SHUTDOWN, powerCommand.get());
+            assertEquals(HostAbi.EINVAL, session.requestPower(2));
         }
         try (ExecutionSession noPower = new ExecutionSession()) {
-            assertEquals(AbiV2.ENOSYS, noPower.requestPower(AbiV2.POWER_SHUTDOWN));
+            assertEquals(HostAbi.ENOSYS, noPower.requestPower(HostAbi.POWER_SHUTDOWN));
         }
     }
 
@@ -94,7 +94,7 @@ class ExecutionSessionTest {
             EventQueue.Pull pull = session.events().pull(0, 64, root, session::consumeInterrupt);
             assertEquals(EventQueue.PULL_EVENT, pull.status());
             ByteBuffer event = ByteBuffer.wrap(pull.data()).order(ByteOrder.LITTLE_ENDIAN);
-            assertEquals(AbiV2.EV_INTERRUPT, event.getInt());
+            assertEquals(HostAbi.EV_INTERRUPT, event.getInt());
             assertEquals(0, event.getInt());
             assertEquals(8, pull.data().length);
             assertEquals(1024, session.events().size(), "queued input must remain intact");

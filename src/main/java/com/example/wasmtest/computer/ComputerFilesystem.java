@@ -160,10 +160,10 @@ public final class ComputerFilesystem {
             target = resolveLocked(input);
         }
         if (!existsLocked(target)) {
-            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+            return FsError.of(HostAbi.ENOENT, "No such file or directory");
         }
         if (!isDirectoryLocked(target)) {
-            return FsError.of(AbiV2.ENOTDIR, "Not a directory");
+            return FsError.of(HostAbi.ENOTDIR, "Not a directory");
         }
         if (!target.equals(cwd)) {
             previousCwd = cwd;
@@ -479,13 +479,13 @@ public final class ComputerFilesystem {
      */
     public synchronized RangeRead readRange(String input, long offset, int length) {
         if (offset < 0 || length < 0) {
-            return new RangeRead(new byte[0], FsError.of(AbiV2.EINVAL, "Invalid range"));
+            return new RangeRead(new byte[0], FsError.of(HostAbi.EINVAL, "Invalid range"));
         }
         String absolute = resolveLocked(input);
         if (isSystemFile(absolute)) {
             byte[] content = systemFileContentLocked(absolute);
             if (content == null) {
-                return new RangeRead(new byte[0], FsError.of(AbiV2.EIO, "Cannot read system file"));
+                return new RangeRead(new byte[0], FsError.of(HostAbi.EIO, "Cannot read system file"));
             }
             if (offset >= content.length || length == 0) {
                 return new RangeRead(new byte[0], null);
@@ -495,7 +495,7 @@ public final class ComputerFilesystem {
             return new RangeRead(Arrays.copyOfRange(content, start, start + count), null);
         }
         if (isSystemDir(absolute)) {
-            return new RangeRead(new byte[0], FsError.of(AbiV2.EISDIR, "Is a directory"));
+            return new RangeRead(new byte[0], FsError.of(HostAbi.EISDIR, "Is a directory"));
         }
         if (isTmpPath(absolute)) {
             VirtualFileSystem.RangeRead result = tmpfs.readRange(tmpRelative(absolute), offset, length);
@@ -503,7 +503,7 @@ public final class ComputerFilesystem {
         }
         MountedDrive drive = driveFor(absolute);
         if (drive == null) {
-            return new RangeRead(new byte[0], FsError.of(AbiV2.ENOENT, "No such file or directory"));
+            return new RangeRead(new byte[0], FsError.of(HostAbi.ENOENT, "No such file or directory"));
         }
         VirtualFileSystem.RangeRead result =
                 drive.filesystem().readRange(driveRelative(absolute, drive), offset, length);
@@ -525,7 +525,7 @@ public final class ComputerFilesystem {
                                                      int dstOffset, int length) {
         if (offset < 0 || length < 0 || dst == null || dstOffset < 0
                 || dstOffset + length > dst.length) {
-            return new RangeReadInto(0, FsError.of(AbiV2.EINVAL, "Invalid range"));
+            return new RangeReadInto(0, FsError.of(HostAbi.EINVAL, "Invalid range"));
         }
         if (length == 0) {
             return new RangeReadInto(0, null);
@@ -534,7 +534,7 @@ public final class ComputerFilesystem {
         if (isSystemFile(absolute)) {
             byte[] content = systemFileContentLocked(absolute);
             if (content == null) {
-                return new RangeReadInto(0, FsError.of(AbiV2.EIO, "Cannot read system file"));
+                return new RangeReadInto(0, FsError.of(HostAbi.EIO, "Cannot read system file"));
             }
             if (offset >= content.length) {
                 return new RangeReadInto(0, null);
@@ -545,7 +545,7 @@ public final class ComputerFilesystem {
             return new RangeReadInto(count, null);
         }
         if (isSystemDir(absolute)) {
-            return new RangeReadInto(0, FsError.of(AbiV2.EISDIR, "Is a directory"));
+            return new RangeReadInto(0, FsError.of(HostAbi.EISDIR, "Is a directory"));
         }
         if (isTmpPath(absolute)) {
             VirtualFileSystem.RangeReadInto result =
@@ -554,7 +554,7 @@ public final class ComputerFilesystem {
         }
         MountedDrive drive = driveFor(absolute);
         if (drive == null) {
-            return new RangeReadInto(0, FsError.of(AbiV2.ENOENT, "No such file or directory"));
+            return new RangeReadInto(0, FsError.of(HostAbi.ENOENT, "No such file or directory"));
         }
         VirtualFileSystem.RangeReadInto result = drive.filesystem()
                 .readRangeInto(driveRelative(absolute, drive), offset, dst, dstOffset, length);
@@ -567,11 +567,11 @@ public final class ComputerFilesystem {
      */
     public synchronized FsError writeRange(String input, long offset, byte[] data) {
         if (offset < 0) {
-            return FsError.of(AbiV2.EINVAL, "Invalid range");
+            return FsError.of(HostAbi.EINVAL, "Invalid range");
         }
         String absolute = resolveLocked(input);
         if (absolute.equals("/") || isSystemDir(absolute) || isSystemFile(absolute)) {
-            return FsError.of(AbiV2.EROFS, "Read-only file system");
+            return FsError.of(HostAbi.EROFS, "Read-only file system");
         }
         if (isTmpPath(absolute)) {
             return tmpfs.writeRange(tmpRelative(absolute), offset, data);
@@ -581,9 +581,9 @@ public final class ComputerFilesystem {
             return drive.filesystem().writeRange(driveRelative(absolute, drive), offset, data);
         }
         if (absolute.startsWith(MOUNT_ROOT + "/")) {
-            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+            return FsError.of(HostAbi.ENOENT, "No such file or directory");
         }
-        return FsError.of(AbiV2.EROFS, "Read-only file system");
+        return FsError.of(HostAbi.EROFS, "Read-only file system");
     }
 
     /** Lists a directory. Returns {@code null} when the path is missing or not a directory. */
@@ -657,7 +657,7 @@ public final class ComputerFilesystem {
 
     private FsError writeAbsResultLocked(String absolutePath, byte[] data) {
         if (absolutePath.equals("/") || isSystemDir(absolutePath) || isSystemFile(absolutePath)) {
-            return FsError.of(AbiV2.EROFS, "Read-only file system");
+            return FsError.of(HostAbi.EROFS, "Read-only file system");
         }
         if (isTmpPath(absolutePath)) {
             return tmpfs.writeFileResult(tmpRelative(absolutePath), data);
@@ -667,9 +667,9 @@ public final class ComputerFilesystem {
             return drive.filesystem().writeFileResult(driveRelative(absolutePath, drive), data);
         }
         if (absolutePath.startsWith(MOUNT_ROOT + "/")) {
-            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+            return FsError.of(HostAbi.ENOENT, "No such file or directory");
         }
-        return FsError.of(AbiV2.EROFS, "Read-only file system");
+        return FsError.of(HostAbi.EROFS, "Read-only file system");
     }
 
     /** Appends bytes to a file, creating it when missing. */
@@ -710,9 +710,9 @@ public final class ComputerFilesystem {
     private FsError mkdirAbsResultLocked(String absolutePath, boolean parents) {
         if (existsLocked(absolutePath)) {
             if (isDirectoryLocked(absolutePath)) {
-                return parents ? null : FsError.of(AbiV2.EEXIST, "File exists");
+                return parents ? null : FsError.of(HostAbi.EEXIST, "File exists");
             }
-            return FsError.of(AbiV2.EEXIST, "File exists");
+            return FsError.of(HostAbi.EEXIST, "File exists");
         }
         if (isTmpPath(absolutePath)) {
             return tmpfs.mkdirResult(tmpRelative(absolutePath), parents);
@@ -722,9 +722,9 @@ public final class ComputerFilesystem {
             return drive.filesystem().mkdirResult(driveRelative(absolutePath, drive), parents);
         }
         if (absolutePath.startsWith(MOUNT_ROOT + "/")) {
-            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+            return FsError.of(HostAbi.ENOENT, "No such file or directory");
         }
-        return FsError.of(AbiV2.EROFS, "Read-only file system");
+        return FsError.of(HostAbi.EROFS, "Read-only file system");
     }
 
     public synchronized String delete(String input, boolean recursive) {
@@ -739,24 +739,24 @@ public final class ComputerFilesystem {
 
     private FsError deleteProtectionResult(String absolutePath) {
         if (absolutePath.equals("/") || isSystemDir(absolutePath) || isSystemFile(absolutePath)) {
-            return FsError.of(AbiV2.EROFS, "Read-only file system");
+            return FsError.of(HostAbi.EROFS, "Read-only file system");
         }
         if (absolutePath.equals(TMP_PATH)) {
-            return FsError.of(AbiV2.EBUSY, "Device or resource busy");
+            return FsError.of(HostAbi.EBUSY, "Device or resource busy");
         }
         MountedDrive drive = driveFor(absolutePath);
         if (drive != null && driveRelative(absolutePath, drive).equals("/")) {
-            return FsError.of(AbiV2.EBUSY, "Device or resource busy");
+            return FsError.of(HostAbi.EBUSY, "Device or resource busy");
         }
         if (drive != null || isTmpPath(absolutePath)) {
             return null;
         }
-        return FsError.of(AbiV2.EROFS, "Read-only file system");
+        return FsError.of(HostAbi.EROFS, "Read-only file system");
     }
 
     private FsError deleteAbsResultLocked(String absolutePath, boolean recursive) {
         if (!existsLocked(absolutePath)) {
-            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+            return FsError.of(HostAbi.ENOENT, "No such file or directory");
         }
         FsError protection = deleteProtectionResult(absolutePath);
         if (protection != null) {
@@ -767,7 +767,7 @@ public final class ComputerFilesystem {
         }
         MountedDrive drive = driveFor(absolutePath);
         if (drive == null) {
-            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+            return FsError.of(HostAbi.ENOENT, "No such file or directory");
         }
         return drive.filesystem().deleteResult(driveRelative(absolutePath, drive), recursive);
     }
@@ -785,7 +785,7 @@ public final class ComputerFilesystem {
     public synchronized FsError copyResult(String sourceInput, String destinationInput, boolean recursive) {
         String source = resolveLocked(sourceInput);
         if (!existsLocked(source)) {
-            return FsError.of(AbiV2.ENOENT,
+            return FsError.of(HostAbi.ENOENT,
                     "cannot stat '" + sourceInput + "': No such file or directory");
         }
         String destination = resolveLocked(destinationInput);
@@ -793,34 +793,34 @@ public final class ComputerFilesystem {
             destination = joinAbsolute(destination, basename(source));
         }
         if (source.equals(destination)) {
-            return FsError.of(AbiV2.EINVAL, "are the same file");
+            return FsError.of(HostAbi.EINVAL, "are the same file");
         }
         return copyAbsResultLocked(source, destination, recursive, 0);
     }
 
     private FsError copyAbsResultLocked(String source, String destination, boolean recursive, int depth) {
         if (depth > MAX_COPY_DEPTH) {
-            return FsError.of(AbiV2.EINVAL, "Too many levels of symbolic links");
+            return FsError.of(HostAbi.EINVAL, "Too many levels of symbolic links");
         }
         if (!existsLocked(source)) {
-            return FsError.of(AbiV2.ENOENT,
+            return FsError.of(HostAbi.ENOENT,
                     "cannot stat '" + source + "': No such file or directory");
         }
         if (isDirectoryLocked(source)) {
             if (source.equals("/")) {
-                return FsError.of(AbiV2.EINVAL, "Cannot copy the root directory");
+                return FsError.of(HostAbi.EINVAL, "Cannot copy the root directory");
             }
             if (!recursive) {
-                return FsError.of(AbiV2.EISDIR, "Is a directory (use -r)");
+                return FsError.of(HostAbi.EISDIR, "Is a directory (use -r)");
             }
             if (isSameOrDescendant(destination, source)) {
-                return FsError.of(AbiV2.EINVAL, "Cannot copy a directory into itself");
+                return FsError.of(HostAbi.EINVAL, "Cannot copy a directory into itself");
             }
             if (isSystemDir(destination) || isSystemFile(destination)) {
-                return FsError.of(AbiV2.EROFS, "Read-only file system");
+                return FsError.of(HostAbi.EROFS, "Read-only file system");
             }
             if (existsLocked(destination) && !isDirectoryLocked(destination)) {
-                return FsError.of(AbiV2.ENOTDIR, "Not a directory");
+                return FsError.of(HostAbi.ENOTDIR, "Not a directory");
             }
             FsError mkdirError = mkdirAbsResultLocked(destination, true);
             if (mkdirError != null) {
@@ -828,7 +828,7 @@ public final class ComputerFilesystem {
             }
             List<VirtualFileSystem.Entry> entries = listAbsLocked(source);
             if (entries == null) {
-                return FsError.of(AbiV2.ENOTDIR, "Not a directory");
+                return FsError.of(HostAbi.ENOTDIR, "Not a directory");
             }
             for (VirtualFileSystem.Entry entry : entries) {
                 String childSource = joinAbsolute(source, entry.name());
@@ -841,11 +841,11 @@ public final class ComputerFilesystem {
             return null;
         }
         if (isDirectoryLocked(destination)) {
-            return FsError.of(AbiV2.EISDIR, "Is a directory");
+            return FsError.of(HostAbi.EISDIR, "Is a directory");
         }
         byte[] data = readAbsLocked(source);
         if (data == null) {
-            return FsError.of(AbiV2.EIO, "cannot read '" + source + "'");
+            return FsError.of(HostAbi.EIO, "cannot read '" + source + "'");
         }
         return writeAbsResultLocked(destination, data);
     }
@@ -867,7 +867,7 @@ public final class ComputerFilesystem {
     public synchronized FsError moveResult(String sourceInput, String destinationInput) {
         String source = resolveLocked(sourceInput);
         if (!existsLocked(source)) {
-            return FsError.of(AbiV2.ENOENT,
+            return FsError.of(HostAbi.ENOENT,
                     "cannot stat '" + sourceInput + "': No such file or directory");
         }
         FsError protection = deleteProtectionResult(source);
@@ -879,10 +879,10 @@ public final class ComputerFilesystem {
             destination = joinAbsolute(destination, basename(source));
         }
         if (source.equals(destination)) {
-            return FsError.of(AbiV2.EINVAL, "are the same file");
+            return FsError.of(HostAbi.EINVAL, "are the same file");
         }
         if (isDirectoryLocked(source) && isSameOrDescendant(destination, source)) {
-            return FsError.of(AbiV2.EINVAL, "Cannot move a directory into itself");
+            return FsError.of(HostAbi.EINVAL, "Cannot move a directory into itself");
         }
         FsError copyError = copyAbsResultLocked(source, destination, true, 0);
         if (copyError != null) {

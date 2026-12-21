@@ -20,7 +20,7 @@ public final class ExecutionSession implements AutoCloseable {
     private RunGuard rootGuard;
 
     public ExecutionSession() {
-        this(AbiV2.CPU_SPIN_LIMIT_MS, null);
+        this(HostAbi.CPU_SPIN_LIMIT_MS, null);
     }
 
     public ExecutionSession(long spinLimitMs, IntConsumer powerCallback) {
@@ -43,11 +43,11 @@ public final class ExecutionSession implements AutoCloseable {
 
     /** Requests a power action ({@code 0=shutdown}, {@code 1=reboot}). */
     public int requestPower(int command) {
-        if (command != AbiV2.POWER_SHUTDOWN && command != AbiV2.POWER_REBOOT) {
-            return AbiV2.EINVAL;
+        if (command != HostAbi.POWER_SHUTDOWN && command != HostAbi.POWER_REBOOT) {
+            return HostAbi.EINVAL;
         }
         if (powerCallback == null) {
-            return AbiV2.ENOSYS;
+            return HostAbi.ENOSYS;
         }
         powerCallback.accept(command);
         return 0;

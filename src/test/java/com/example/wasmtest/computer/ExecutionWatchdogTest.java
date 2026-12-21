@@ -101,6 +101,37 @@ class ExecutionWatchdogTest {
     }
 
     @Test
+    void resumeKeepingBudgetPreservesAccumulatedTime() throws Exception {
+        try (ExecutionWatchdog watchdog = new ExecutionWatchdog(200)) {
+            RunGuard guard = new RunGuard();
+            CountDownLatch done = new CountDownLatch(1);
+            AtomicBoolean interrupted = new AtomicBoolean(false);
+            Thread worker = new Thread(() -> {
+                watchdog.register(guard, Thread.currentThread());
+                try {
+                    // Charge ~100 ms, then wait for a "child" for 300 ms without draining.
+                    Thread.sleep(100L);
+                    watchdog.pause(guard);
+                    Thread.sleep(300L);
+                    watchdog.resumeKeepingBudget(guard);
+                    // The old ~100 ms plus this 150 ms must exceed the 200 ms limit.
+                    Thread.sleep(150L);
+                } catch (InterruptedException e) {
+                    interrupted.set(true);
+                } finally {
+                    watchdog.unregister(guard);
+                    done.countDown();
+                }
+            }, "watchdog-keep-budget-test");
+            worker.setDaemon(true);
+            worker.start();
+            assertTrue(done.await(3, TimeUnit.SECONDS), "watchdog test thread did not finish");
+            assertTrue(interrupted.get(), "waiting for a child must not reset the parent budget");
+            assertEquals(RunGuard.CancelReason.TIMED_OUT, guard.cancelReason());
+        }
+    }
+
+    @Test
     void pausingOneProcessDoesNotPauseAnother() throws Exception {
         try (ExecutionWatchdog watchdog = new ExecutionWatchdog(150)) {
             RunGuard pausedGuard = new RunGuard();

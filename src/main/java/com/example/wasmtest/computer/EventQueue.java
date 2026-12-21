@@ -9,7 +9,7 @@ import java.util.function.BooleanSupplier;
 
 /**
  * Bounded FIFO queue of raw input events for one computer session. Events are encoded
- * on demand in the v2 wire format:
+ * on demand in the host event wire format:
  *
  * <pre>
  * u32 type (little endian)
@@ -23,7 +23,7 @@ public final class EventQueue {
 
     public static final int PULL_EVENT = 0;
     public static final int PULL_TIMEOUT = 1;
-    public static final int PULL_TOO_SMALL = AbiV2.ERANGE;
+    public static final int PULL_TOO_SMALL = HostAbi.ERANGE;
 
     private static final long MAX_WAIT_SLICE_MS = 10L;
 
@@ -34,7 +34,7 @@ public final class EventQueue {
 
         public byte[] encode() {
             int padded = (payload.length + 3) & ~3;
-            ByteBuffer buffer = ByteBuffer.allocate(AbiV2.EVENT_HEADER_SIZE + padded)
+            ByteBuffer buffer = ByteBuffer.allocate(HostAbi.EVENT_HEADER_SIZE + padded)
                     .order(ByteOrder.LITTLE_ENDIAN);
             buffer.putInt(type);
             buffer.putInt(payload.length);
@@ -53,7 +53,7 @@ public final class EventQueue {
         }
 
         public static Pull tooSmall() {
-            return new Pull(AbiV2.ERANGE, null);
+            return new Pull(HostAbi.ERANGE, null);
         }
     }
 
@@ -76,13 +76,13 @@ public final class EventQueue {
         payload.putInt(keyCode);
         payload.putInt(scancode);
         payload.putInt(modifiers);
-        offer(new Event(AbiV2.EV_KEY_DOWN, payload.array()));
+        offer(new Event(HostAbi.EV_KEY_DOWN, payload.array()));
     }
 
     public synchronized void pushChar(int codepoint) {
         ByteBuffer payload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
         payload.putInt(codepoint);
-        offer(new Event(AbiV2.EV_CHAR, payload.array()));
+        offer(new Event(HostAbi.EV_CHAR, payload.array()));
     }
 
     public synchronized void pushPaste(byte[] utf8) {
@@ -92,7 +92,7 @@ public final class EventQueue {
         }
         int offset = 0;
         while (offset < source.length) {
-            int end = Math.min(source.length, offset + AbiV2.MAX_EVENT_PASTE_BYTES);
+            int end = Math.min(source.length, offset + HostAbi.MAX_EVENT_PASTE_BYTES);
             if (end < source.length) {
                 // Never split a UTF-8 sequence: back up to the leading byte of the character
                 // that would straddle the chunk boundary.
@@ -104,7 +104,7 @@ public final class EventQueue {
                     end = boundary;
                 }
             }
-            offer(new Event(AbiV2.EV_PASTE, Arrays.copyOfRange(source, offset, end)));
+            offer(new Event(HostAbi.EV_PASTE, Arrays.copyOfRange(source, offset, end)));
             offset = end;
         }
     }
@@ -116,18 +116,18 @@ public final class EventQueue {
     public synchronized void pushScroll(int delta) {
         ByteBuffer payload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
         payload.putInt(delta);
-        offer(new Event(AbiV2.EV_SCROLL, payload.array()));
+        offer(new Event(HostAbi.EV_SCROLL, payload.array()));
     }
 
     public synchronized void pushResize(int width, int height) {
         ByteBuffer payload = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
         payload.putInt(width);
         payload.putInt(height);
-        offer(new Event(AbiV2.EV_RESIZE, payload.array()));
+        offer(new Event(HostAbi.EV_RESIZE, payload.array()));
     }
 
     public synchronized void pushInterrupt() {
-        offer(new Event(AbiV2.EV_INTERRUPT, new byte[0]));
+        offer(new Event(HostAbi.EV_INTERRUPT, new byte[0]));
     }
 
     private void offer(Event event) {
@@ -229,13 +229,13 @@ public final class EventQueue {
     }
 
     private static Pull pollInterrupt(BooleanSupplier interruptRequested, int cap) {
-        if (interruptRequested == null || cap < AbiV2.EVENT_HEADER_SIZE) {
+        if (interruptRequested == null || cap < HostAbi.EVENT_HEADER_SIZE) {
             return null;
         }
         if (!interruptRequested.getAsBoolean()) {
             return null;
         }
-        return Pull.event(new Event(AbiV2.EV_INTERRUPT, new byte[0]).encode());
+        return Pull.event(new Event(HostAbi.EV_INTERRUPT, new byte[0]).encode());
     }
 
     private Pull takeHeadIfFits(int cap) {

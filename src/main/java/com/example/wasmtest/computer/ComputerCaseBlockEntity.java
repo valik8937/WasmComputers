@@ -483,7 +483,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
 
     private ExecutionSession ensureSession() {
         if (session == null) {
-            session = new ExecutionSession(AbiV2.CPU_SPIN_LIMIT_MS, this::schedulePowerRequest);
+            session = new ExecutionSession(HostAbi.CPU_SPIN_LIMIT_MS, this::schedulePowerRequest);
         }
         return session;
     }
@@ -500,7 +500,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
      * powering off/rebooting cancels the current run and mutates the block entity.
      */
     private void schedulePowerRequest(int command) {
-        if (command != AbiV2.POWER_SHUTDOWN && command != AbiV2.POWER_REBOOT) {
+        if (command != HostAbi.POWER_SHUTDOWN && command != HostAbi.POWER_REBOOT) {
             return;
         }
         MinecraftServer server = level != null ? level.getServer() : null;
@@ -508,9 +508,9 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
             return;
         }
         server.execute(() -> {
-            if (command == AbiV2.POWER_SHUTDOWN) {
+            if (command == HostAbi.POWER_SHUTDOWN) {
                 powerOff();
-            } else if (command == AbiV2.POWER_REBOOT) {
+            } else if (command == HostAbi.POWER_REBOOT) {
                 reboot();
             }
         });

@@ -32,34 +32,34 @@ class EventQueueTest {
         queue.pushInterrupt();
 
         ByteBuffer key = event(queue, 64);
-        assertEquals(AbiV2.EV_KEY_DOWN, key.getInt());
+        assertEquals(HostAbi.EV_KEY_DOWN, key.getInt());
         assertEquals(12, key.getInt());
         assertEquals(65, key.getInt());
         assertEquals(30, key.getInt());
         assertEquals(2, key.getInt());
 
         ByteBuffer ch = event(queue, 64);
-        assertEquals(AbiV2.EV_CHAR, ch.getInt());
+        assertEquals(HostAbi.EV_CHAR, ch.getInt());
         assertEquals(4, ch.getInt());
         assertEquals('A', ch.getInt());
 
         ByteBuffer paste = event(queue, 64);
-        assertEquals(AbiV2.EV_PASTE, paste.getInt());
+        assertEquals(HostAbi.EV_PASTE, paste.getInt());
         assertEquals("привіт".getBytes(StandardCharsets.UTF_8).length, paste.getInt());
 
         ByteBuffer scroll = event(queue, 64);
-        assertEquals(AbiV2.EV_SCROLL, scroll.getInt());
+        assertEquals(HostAbi.EV_SCROLL, scroll.getInt());
         assertEquals(4, scroll.getInt());
         assertEquals(-1, scroll.getInt());
 
         ByteBuffer resize = event(queue, 64);
-        assertEquals(AbiV2.EV_RESIZE, resize.getInt());
+        assertEquals(HostAbi.EV_RESIZE, resize.getInt());
         assertEquals(8, resize.getInt());
         assertEquals(80, resize.getInt());
         assertEquals(25, resize.getInt());
 
         ByteBuffer interrupt = event(queue, 64);
-        assertEquals(AbiV2.EV_INTERRUPT, interrupt.getInt());
+        assertEquals(HostAbi.EV_INTERRUPT, interrupt.getInt());
         assertEquals(0, interrupt.getInt());
     }
 
@@ -71,7 +71,7 @@ class EventQueueTest {
         assertEquals(EventQueue.PULL_EVENT, pull.status());
         assertEquals(16, pull.data().length, "8-byte header + 5 bytes + 3 padding");
         ByteBuffer buffer = ByteBuffer.wrap(pull.data()).order(ByteOrder.LITTLE_ENDIAN);
-        assertEquals(AbiV2.EV_PASTE, buffer.getInt());
+        assertEquals(HostAbi.EV_PASTE, buffer.getInt());
         assertEquals(5, buffer.getInt());
         assertEquals("abcde", new String(pull.data(), 8, 5, StandardCharsets.UTF_8));
         assertEquals(0, pull.data()[13]);
@@ -83,12 +83,12 @@ class EventQueueTest {
     void longPasteIsSplitOnUtf8Boundaries() {
         EventQueue queue = new EventQueue(4);
         queue.pushPaste("a".repeat(5000));
-        EventQueue.Pull first = queue.pull(0, AbiV2.MAX_EVENT_BYTES, new RunGuard());
+        EventQueue.Pull first = queue.pull(0, HostAbi.MAX_EVENT_BYTES, new RunGuard());
         assertEquals(EventQueue.PULL_EVENT, first.status());
-        assertEquals(AbiV2.MAX_EVENT_PASTE_BYTES, payloadLength(first.data()));
-        EventQueue.Pull second = queue.pull(0, AbiV2.MAX_EVENT_BYTES, new RunGuard());
+        assertEquals(HostAbi.MAX_EVENT_PASTE_BYTES, payloadLength(first.data()));
+        EventQueue.Pull second = queue.pull(0, HostAbi.MAX_EVENT_BYTES, new RunGuard());
         assertEquals(EventQueue.PULL_EVENT, second.status());
-        assertEquals(5000 - AbiV2.MAX_EVENT_PASTE_BYTES, payloadLength(second.data()));
+        assertEquals(5000 - HostAbi.MAX_EVENT_PASTE_BYTES, payloadLength(second.data()));
         assertEquals(0, queue.size());
 
         // Multi-byte characters are never split across EV_PASTE events.
@@ -98,11 +98,11 @@ class EventQueueTest {
         StringBuilder reassembled = new StringBuilder();
         int events = 0;
         while (multibyte.size() > 0) {
-            EventQueue.Pull pull = multibyte.pull(0, AbiV2.MAX_EVENT_BYTES, new RunGuard());
+            EventQueue.Pull pull = multibyte.pull(0, HostAbi.MAX_EVENT_BYTES, new RunGuard());
             assertEquals(EventQueue.PULL_EVENT, pull.status());
-            assertEquals(AbiV2.EV_PASTE, ByteBuffer.wrap(pull.data()).order(ByteOrder.LITTLE_ENDIAN).getInt());
+            assertEquals(HostAbi.EV_PASTE, ByteBuffer.wrap(pull.data()).order(ByteOrder.LITTLE_ENDIAN).getInt());
             int payloadLength = payloadLength(pull.data());
-            assertTrue(payloadLength <= AbiV2.MAX_EVENT_PASTE_BYTES);
+            assertTrue(payloadLength <= HostAbi.MAX_EVENT_PASTE_BYTES);
             reassembled.append(new String(pull.data(), 8, payloadLength, StandardCharsets.UTF_8));
             events++;
         }
@@ -123,7 +123,7 @@ class EventQueueTest {
 
         queue.pushChar('Z');
         EventQueue.Pull tooSmall = queue.pull(0, 8, new RunGuard());
-        assertEquals(AbiV2.ERANGE, tooSmall.status());
+        assertEquals(HostAbi.ERANGE, tooSmall.status());
         assertEquals(1, queue.size(), "the event must remain queued when the buffer is too small");
 
         EventQueue.Pull retried = queue.pull(0, 64, new RunGuard());
@@ -159,7 +159,7 @@ class EventQueueTest {
         EventQueue.Pull interrupt = queue.pull(0, 64, new RunGuard(), () -> pending.getAndSet(false));
         assertEquals(EventQueue.PULL_EVENT, interrupt.status());
         ByteBuffer buffer = ByteBuffer.wrap(interrupt.data()).order(ByteOrder.LITTLE_ENDIAN);
-        assertEquals(AbiV2.EV_INTERRUPT, buffer.getInt());
+        assertEquals(HostAbi.EV_INTERRUPT, buffer.getInt());
         assertEquals(0, buffer.getInt());
         assertEquals(8, interrupt.data().length);
         assertEquals(1, queue.size(), "the queued EV_CHAR must remain");
@@ -167,7 +167,7 @@ class EventQueueTest {
 
         EventQueue.Pull next = queue.pull(0, 64, new RunGuard(), () -> pending.getAndSet(false));
         assertEquals(EventQueue.PULL_EVENT, next.status());
-        assertEquals(AbiV2.EV_CHAR,
+        assertEquals(HostAbi.EV_CHAR,
                 ByteBuffer.wrap(next.data()).order(ByteOrder.LITTLE_ENDIAN).getInt());
     }
 }

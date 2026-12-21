@@ -58,21 +58,21 @@ class VirtualFileSystemRangeTest {
         }
         assertEquals('!', extended[15]);
 
-        assertEquals(AbiV2.ENOENT, fs.readRange("/missing", 0, 1).error().code());
+        assertEquals(HostAbi.ENOENT, fs.readRange("/missing", 0, 1).error().code());
         assertNull(fs.mkdir("/dir", false));
-        assertEquals(AbiV2.EISDIR, fs.readRange("/dir", 0, 1).error().code());
-        assertEquals(AbiV2.EISDIR,
+        assertEquals(HostAbi.EISDIR, fs.readRange("/dir", 0, 1).error().code());
+        assertEquals(HostAbi.EISDIR,
                 fs.writeRange("/dir", 0, new byte[]{1}).code());
-        assertEquals(AbiV2.EINVAL,
+        assertEquals(HostAbi.EINVAL,
                 fs.readRange("/data.bin", -1, 1).error().code());
-        assertEquals(AbiV2.EINVAL,
+        assertEquals(HostAbi.EINVAL,
                 fs.writeRange("/data.bin", -1, new byte[]{1}).code());
-        assertEquals(AbiV2.EFBIG,
+        assertEquals(HostAbi.EFBIG,
                 fs.writeRange("/data.bin", VirtualFileSystem.MAX_FILE_SIZE, new byte[]{1}).code());
 
         VirtualFileSystem tiny = new VirtualFileSystem(10);
         assertNull(tiny.writeFile("/f", new byte[]{1, 2, 3, 4, 5, 6}));
-        assertEquals(AbiV2.ENOSPC,
+        assertEquals(HostAbi.ENOSPC,
                 tiny.writeRange("/f", 8, new byte[]{1, 2, 3}).code());
         assertEquals(6, tiny.size("/f"));
     }
@@ -86,17 +86,17 @@ class VirtualFileSystemRangeTest {
     void computerFilesystemTypedResultsAndRangeIo() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
 
-        assertEquals(AbiV2.EROFS,
+        assertEquals(HostAbi.EROFS,
                 filesystem.writeFileResult("/etc/hello", new byte[]{1}).code());
-        assertEquals(AbiV2.EROFS,
+        assertEquals(HostAbi.EROFS,
                 filesystem.mkdirResult("/usr/new", true).code());
-        assertEquals(AbiV2.EEXIST,
+        assertEquals(HostAbi.EEXIST,
                 filesystem.mkdirResult("/mnt/ssd", false).code());
-        assertEquals(AbiV2.EBUSY,
+        assertEquals(HostAbi.EBUSY,
                 filesystem.deleteResult("/mnt/ssd", false).code());
-        assertEquals(AbiV2.EROFS,
+        assertEquals(HostAbi.EROFS,
                 filesystem.deleteResult("/bin/hello.wat", true).code());
-        assertEquals(AbiV2.ENOENT,
+        assertEquals(HostAbi.ENOENT,
                 filesystem.deleteResult("/mnt/ssd/missing", false).code());
 
         assertNull(filesystem.writeFileResult("/mnt/ssd/blob.bin", new byte[]{0, 1, 2, 3, 4, 5}));
@@ -105,22 +105,22 @@ class VirtualFileSystemRangeTest {
         assertTrue(range.ok());
         assertTrue(Arrays.equals(new byte[]{1, 9, 9, 4}, range.data()));
 
-        assertEquals(AbiV2.EROFS,
+        assertEquals(HostAbi.EROFS,
                 filesystem.writeRange("/etc/hostname", 0, new byte[]{1}).code());
-        assertEquals(AbiV2.ENOENT,
+        assertEquals(HostAbi.ENOENT,
                 filesystem.writeRange("/mnt/not-mounted/file", 0, new byte[]{1}).code());
 
         // System files support range reads through the same API.
         ComputerFilesystem.RangeRead system = filesystem.readRange("/bin/hello.wat", 0, 6);
         assertTrue(system.ok());
         assertEquals("(modul", new String(system.data(), StandardCharsets.UTF_8));
-        assertEquals(AbiV2.EISDIR, filesystem.readRange("/bin", 0, 1).error().code());
+        assertEquals(HostAbi.EISDIR, filesystem.readRange("/bin", 0, 1).error().code());
 
-        assertEquals(AbiV2.EEXIST,
+        assertEquals(HostAbi.EEXIST,
                 filesystem.mkdirResult("/mnt/ssd", false).code());
         assertNull(filesystem.mkdirResult("/mnt/ssd/newdir", false));
         assertNull(filesystem.mkdirResult("/mnt/ssd/newdir/child", false));
-        assertEquals(AbiV2.ENOTEMPTY,
+        assertEquals(HostAbi.ENOTEMPTY,
                 filesystem.deleteResult("/mnt/ssd/newdir", false).code());
     }
 
@@ -131,17 +131,17 @@ class VirtualFileSystemRangeTest {
 
         FdTable.OpenResult missing = table.openResult("missing.bin", FdTable.OPEN_READ);
         assertFalse(missing.ok());
-        assertEquals(AbiV2.ENOENT, missing.error().code());
+        assertEquals(HostAbi.ENOENT, missing.error().code());
 
         assertNull(filesystem.mkdir("/mnt/ssd/dir", false));
         FdTable.OpenResult directory = table.openResult("dir", FdTable.OPEN_READ);
         assertFalse(directory.ok());
-        assertEquals(AbiV2.EISDIR, directory.error().code());
+        assertEquals(HostAbi.EISDIR, directory.error().code());
 
         FdTable.OpenResult readOnly = table.openResult("/etc/hostname",
                 FdTable.OPEN_READ | FdTable.OPEN_WRITE);
         assertFalse(readOnly.ok());
-        assertEquals(AbiV2.EROFS, readOnly.error().code());
+        assertEquals(HostAbi.EROFS, readOnly.error().code());
 
         FdTable.OpenResult created = table.openResult("fd.bin",
                 FdTable.OPEN_READ | FdTable.OPEN_WRITE | FdTable.OPEN_CREATE);
@@ -166,12 +166,12 @@ class VirtualFileSystemRangeTest {
         assertEquals("12a", new String(read.data(), StandardCharsets.UTF_8));
 
         assertFalse(table.readResult(999, 1).ok());
-        assertEquals(AbiV2.EBADF, table.readResult(999, 1).error().code());
-        assertEquals(AbiV2.EBADF, table.writeResult(999, new byte[]{1}).error().code());
+        assertEquals(HostAbi.EBADF, table.readResult(999, 1).error().code());
+        assertEquals(HostAbi.EBADF, table.writeResult(999, new byte[]{1}).error().code());
 
         assertNull(table.closeResult(fd));
-        assertEquals(AbiV2.EBADF, table.closeResult(fd).code());
-        assertEquals(AbiV2.EBADF, table.readResult(fd, 1).error().code());
+        assertEquals(HostAbi.EBADF, table.closeResult(fd).code());
+        assertEquals(HostAbi.EBADF, table.readResult(fd, 1).error().code());
 
         // A descriptor whose backing file disappeared is recreated by a write (legacy
         // whole-file semantics preserved by the range writer).
@@ -205,8 +205,8 @@ class VirtualFileSystemRangeTest {
         assertEquals(2, table.closeOwnedBy(child));
         assertEquals(1, table.size());
         assertTrue(table.readResult(parentFd.fd(), 1).ok(), "parent descriptor must stay open");
-        assertEquals(AbiV2.EBADF, table.readResult(childFd.fd(), 1).error().code());
-        assertEquals(AbiV2.EBADF, table.readResult(childFd2.fd(), 1).error().code());
+        assertEquals(HostAbi.EBADF, table.readResult(childFd.fd(), 1).error().code());
+        assertEquals(HostAbi.EBADF, table.readResult(childFd2.fd(), 1).error().code());
         assertEquals(0, table.closeOwnedBy(null));
     }
 }

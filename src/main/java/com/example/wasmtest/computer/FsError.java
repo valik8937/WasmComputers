@@ -1,9 +1,9 @@
 package com.example.wasmtest.computer;
 
 /**
- * Typed filesystem error carrying a stable v2 errno plus the legacy human readable
+ * Typed filesystem error carrying a stable host errno plus the legacy human readable
  * message. Legacy {@code String}-returning filesystem methods return {@link #message()};
- * v2 host imports return {@link #code()}. A {@code null} {@code FsError} means success.
+ * Host imports return {@link #code()}. A {@code null} {@code FsError} means success.
  */
 public record FsError(int code, String message) {
     public FsError {
@@ -29,26 +29,26 @@ public record FsError(int code, String message) {
             return null;
         }
         int code = switch (message) {
-            case "No such file or directory" -> AbiV2.ENOENT;
-            case "File exists" -> AbiV2.EEXIST;
-            case "Read-only file system" -> AbiV2.EROFS;
-            case "Is a directory" -> AbiV2.EISDIR;
-            case "Not a directory" -> AbiV2.ENOTDIR;
-            case "Directory not empty" -> AbiV2.ENOTEMPTY;
-            case "Device or resource busy" -> AbiV2.EBUSY;
+            case "No such file or directory" -> HostAbi.ENOENT;
+            case "File exists" -> HostAbi.EEXIST;
+            case "Read-only file system" -> HostAbi.EROFS;
+            case "Is a directory" -> HostAbi.EISDIR;
+            case "Not a directory" -> HostAbi.ENOTDIR;
+            case "Directory not empty" -> HostAbi.ENOTEMPTY;
+            case "Device or resource busy" -> HostAbi.EBUSY;
             default -> {
                 if (message.startsWith("Path too long") || message.startsWith("Path too deep")
                         || message.startsWith("Invalid file name")) {
-                    yield AbiV2.ENAMETOOLONG;
+                    yield HostAbi.ENAMETOOLONG;
                 }
                 if (message.startsWith("File too large")) {
-                    yield AbiV2.EFBIG;
+                    yield HostAbi.EFBIG;
                 }
                 if (message.startsWith("Disk full") || message.startsWith("Directory full")
                         || message.startsWith("Filesystem full")) {
-                    yield AbiV2.ENOSPC;
+                    yield HostAbi.ENOSPC;
                 }
-                yield AbiV2.EINVAL;
+                yield HostAbi.EINVAL;
             }
         };
         return new FsError(code, message);

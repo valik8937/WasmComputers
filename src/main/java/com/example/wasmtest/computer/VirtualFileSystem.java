@@ -123,17 +123,17 @@ public final class VirtualFileSystem {
 
     private static FsError validateNewPath(String normalizedPath) {
         if (normalizedPath.length() > MAX_PATH_LENGTH) {
-            return FsError.of(AbiV2.ENAMETOOLONG,
+            return FsError.of(HostAbi.ENAMETOOLONG,
                     "Path too long (max " + MAX_PATH_LENGTH + " chars)");
         }
         String[] parts = segments(normalizedPath);
         if (parts.length > MAX_DEPTH) {
-            return FsError.of(AbiV2.ENAMETOOLONG,
+            return FsError.of(HostAbi.ENAMETOOLONG,
                     "Path too deep (max " + MAX_DEPTH + " levels)");
         }
         for (String part : parts) {
             if (!isValidName(part)) {
-                int code = part.length() > MAX_NAME_LENGTH ? AbiV2.ENAMETOOLONG : AbiV2.EINVAL;
+                int code = part.length() > MAX_NAME_LENGTH ? HostAbi.ENAMETOOLONG : HostAbi.EINVAL;
                 return FsError.of(code, "Invalid file name '" + part
                         + "' (allowed: letters, digits, _ - . + ; max "
                         + MAX_NAME_LENGTH + " chars)");
@@ -200,7 +200,7 @@ public final class VirtualFileSystem {
     public synchronized FsError writeFileResult(String path, byte[] data) {
         String normalized = normalize(path);
         if (normalized.equals("/")) {
-            return FsError.of(AbiV2.EISDIR, "Is a directory");
+            return FsError.of(HostAbi.EISDIR, "Is a directory");
         }
         FsError invalid = validateNewPath(normalized);
         if (invalid != null) {
@@ -208,7 +208,7 @@ public final class VirtualFileSystem {
         }
         byte[] bytes = data == null ? new byte[0] : data;
         if (bytes.length > MAX_FILE_SIZE) {
-            return FsError.of(AbiV2.EFBIG,
+            return FsError.of(HostAbi.EFBIG,
                     "File too large (max " + MAX_FILE_SIZE + " bytes)");
         }
         String[] parts = segments(normalized);
@@ -216,31 +216,31 @@ public final class VirtualFileSystem {
         for (int i = 0; i < parts.length - 1; i++) {
             Node child = directory.children.get(parts[i]);
             if (child == null) {
-                return FsError.of(AbiV2.ENOENT, "No such file or directory");
+                return FsError.of(HostAbi.ENOENT, "No such file or directory");
             }
             if (!child.directory) {
-                return FsError.of(AbiV2.ENOTDIR, "Not a directory");
+                return FsError.of(HostAbi.ENOTDIR, "Not a directory");
             }
             directory = child;
         }
         String name = parts[parts.length - 1];
         Node existing = directory.children.get(name);
         if (existing != null && existing.directory) {
-            return FsError.of(AbiV2.EISDIR, "Is a directory");
+            return FsError.of(HostAbi.EISDIR, "Is a directory");
         }
         if (existing == null) {
             if (directory.children.size() >= MAX_CHILDREN) {
-                return FsError.of(AbiV2.ENOSPC,
+                return FsError.of(HostAbi.ENOSPC,
                         "Directory full (max " + MAX_CHILDREN + " entries)");
             }
             if (countNodes(root) >= MAX_NODES) {
-                return FsError.of(AbiV2.ENOSPC, "Filesystem full (too many entries)");
+                return FsError.of(HostAbi.ENOSPC, "Filesystem full (too many entries)");
             }
         }
         int oldSize = existing == null ? 0 : existing.data.length;
         int newUsed = usedBytes() - oldSize + bytes.length;
         if (newUsed > capacityBytes) {
-            return FsError.of(AbiV2.ENOSPC,
+            return FsError.of(HostAbi.ENOSPC,
                     "Disk full (" + newUsed + " > " + capacityBytes + " bytes)");
         }
         if (existing == null) {
@@ -266,14 +266,14 @@ public final class VirtualFileSystem {
      */
     public synchronized RangeRead readRange(String path, long offset, int length) {
         if (offset < 0 || length < 0) {
-            return new RangeRead(new byte[0], FsError.of(AbiV2.EINVAL, "Invalid range"));
+            return new RangeRead(new byte[0], FsError.of(HostAbi.EINVAL, "Invalid range"));
         }
         Node node = find(normalize(path));
         if (node == null) {
-            return new RangeRead(new byte[0], FsError.of(AbiV2.ENOENT, "No such file or directory"));
+            return new RangeRead(new byte[0], FsError.of(HostAbi.ENOENT, "No such file or directory"));
         }
         if (node.directory) {
-            return new RangeRead(new byte[0], FsError.of(AbiV2.EISDIR, "Is a directory"));
+            return new RangeRead(new byte[0], FsError.of(HostAbi.EISDIR, "Is a directory"));
         }
         if (offset >= node.data.length || length == 0) {
             return new RangeRead(new byte[0], null);
@@ -298,14 +298,14 @@ public final class VirtualFileSystem {
                                                      int dstOffset, int length) {
         if (offset < 0 || length < 0 || dst == null || dstOffset < 0
                 || dstOffset + length > dst.length) {
-            return new RangeReadInto(0, FsError.of(AbiV2.EINVAL, "Invalid range"));
+            return new RangeReadInto(0, FsError.of(HostAbi.EINVAL, "Invalid range"));
         }
         Node node = find(normalize(path));
         if (node == null) {
-            return new RangeReadInto(0, FsError.of(AbiV2.ENOENT, "No such file or directory"));
+            return new RangeReadInto(0, FsError.of(HostAbi.ENOENT, "No such file or directory"));
         }
         if (node.directory) {
-            return new RangeReadInto(0, FsError.of(AbiV2.EISDIR, "Is a directory"));
+            return new RangeReadInto(0, FsError.of(HostAbi.EISDIR, "Is a directory"));
         }
         if (offset >= node.data.length || length == 0) {
             return new RangeReadInto(0, null);
@@ -323,14 +323,14 @@ public final class VirtualFileSystem {
      */
     public synchronized FsError writeRange(String path, long offset, byte[] data) {
         if (offset < 0) {
-            return FsError.of(AbiV2.EINVAL, "Invalid range");
+            return FsError.of(HostAbi.EINVAL, "Invalid range");
         }
         Node node = find(normalize(path));
         if (node == null) {
-            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+            return FsError.of(HostAbi.ENOENT, "No such file or directory");
         }
         if (node.directory) {
-            return FsError.of(AbiV2.EISDIR, "Is a directory");
+            return FsError.of(HostAbi.EISDIR, "Is a directory");
         }
         byte[] payload = data == null ? new byte[0] : data;
         if (payload.length == 0) {
@@ -338,7 +338,7 @@ public final class VirtualFileSystem {
         }
         long end = offset + payload.length;
         if (end > MAX_FILE_SIZE) {
-            return FsError.of(AbiV2.EFBIG,
+            return FsError.of(HostAbi.EFBIG,
                     "File too large (max " + MAX_FILE_SIZE + " bytes)");
         }
         int oldLength = node.data.length;
@@ -346,7 +346,7 @@ public final class VirtualFileSystem {
         if (newLength != oldLength) {
             int newUsed = usedBytes() - oldLength + newLength;
             if (newUsed > capacityBytes) {
-                return FsError.of(AbiV2.ENOSPC,
+                return FsError.of(HostAbi.ENOSPC,
                         "Disk full (" + newUsed + " > " + capacityBytes + " bytes)");
             }
             node.data = Arrays.copyOf(node.data, newLength);
@@ -381,7 +381,7 @@ public final class VirtualFileSystem {
     public synchronized FsError mkdirResult(String path, boolean parents) {
         String normalized = normalize(path);
         if (normalized.equals("/")) {
-            return parents ? null : FsError.of(AbiV2.EEXIST, "File exists");
+            return parents ? null : FsError.of(HostAbi.EEXIST, "File exists");
         }
         FsError invalid = validateNewPath(normalized);
         if (invalid != null) {
@@ -394,24 +394,24 @@ public final class VirtualFileSystem {
             Node child = directory.children.get(part);
             if (child == null) {
                 if (!parents && i < parts.length - 1) {
-                    return FsError.of(AbiV2.ENOENT, "No such file or directory");
+                    return FsError.of(HostAbi.ENOENT, "No such file or directory");
                 }
                 if (directory.children.size() >= MAX_CHILDREN) {
-                    return FsError.of(AbiV2.ENOSPC,
+                    return FsError.of(HostAbi.ENOSPC,
                             "Directory full (max " + MAX_CHILDREN + " entries)");
                 }
                 if (countNodes(root) >= MAX_NODES) {
-                    return FsError.of(AbiV2.ENOSPC, "Filesystem full (too many entries)");
+                    return FsError.of(HostAbi.ENOSPC, "Filesystem full (too many entries)");
                 }
                 child = new Node(true);
                 directory.children.put(part, child);
                 dirty = true;
             } else if (!child.directory) {
                 return i == parts.length - 1
-                        ? FsError.of(AbiV2.EEXIST, "File exists")
-                        : FsError.of(AbiV2.ENOTDIR, "Not a directory");
+                        ? FsError.of(HostAbi.EEXIST, "File exists")
+                        : FsError.of(HostAbi.ENOTDIR, "Not a directory");
             } else if (i == parts.length - 1 && !parents) {
-                return FsError.of(AbiV2.EEXIST, "File exists");
+                return FsError.of(HostAbi.EEXIST, "File exists");
             }
             directory = child;
         }
@@ -432,27 +432,27 @@ public final class VirtualFileSystem {
     public synchronized FsError deleteResult(String path, boolean recursive) {
         String normalized = normalize(path);
         if (normalized.equals("/")) {
-            return FsError.of(AbiV2.EBUSY, "Cannot remove root directory");
+            return FsError.of(HostAbi.EBUSY, "Cannot remove root directory");
         }
         String[] parts = segments(normalized);
         Node directory = root;
         for (int i = 0; i < parts.length - 1; i++) {
             Node child = directory.children.get(parts[i]);
             if (child == null) {
-                return FsError.of(AbiV2.ENOENT, "No such file or directory");
+                return FsError.of(HostAbi.ENOENT, "No such file or directory");
             }
             if (!child.directory) {
-                return FsError.of(AbiV2.ENOTDIR, "Not a directory");
+                return FsError.of(HostAbi.ENOTDIR, "Not a directory");
             }
             directory = child;
         }
         String name = parts[parts.length - 1];
         Node target = directory.children.get(name);
         if (target == null) {
-            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+            return FsError.of(HostAbi.ENOENT, "No such file or directory");
         }
         if (target.directory && !target.children.isEmpty() && !recursive) {
-            return FsError.of(AbiV2.ENOTEMPTY, "Directory not empty");
+            return FsError.of(HostAbi.ENOTEMPTY, "Directory not empty");
         }
         directory.children.remove(name);
         dirty = true;
@@ -473,11 +473,11 @@ public final class VirtualFileSystem {
     public synchronized FsError renameResult(String path, String newName) {
         String normalized = normalize(path);
         if (normalized.equals("/")) {
-            return FsError.of(AbiV2.EBUSY, "Cannot rename root directory");
+            return FsError.of(HostAbi.EBUSY, "Cannot rename root directory");
         }
         if (!isValidName(newName)) {
             int code = newName != null && newName.length() > MAX_NAME_LENGTH
-                    ? AbiV2.ENAMETOOLONG : AbiV2.EINVAL;
+                    ? HostAbi.ENAMETOOLONG : HostAbi.EINVAL;
             return FsError.of(code, "Invalid file name '" + newName
                     + "' (allowed: letters, digits, _ - . + ; max "
                     + MAX_NAME_LENGTH + " chars)");
@@ -491,17 +491,17 @@ public final class VirtualFileSystem {
         }
         Node directory = find(parentPath);
         if (directory == null || !directory.directory) {
-            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+            return FsError.of(HostAbi.ENOENT, "No such file or directory");
         }
         Node target = directory.children.get(oldName);
         if (target == null) {
-            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+            return FsError.of(HostAbi.ENOENT, "No such file or directory");
         }
         if (oldName.equals(newName)) {
             return null;
         }
         if (directory.children.containsKey(newName)) {
-            return FsError.of(AbiV2.EEXIST, "File exists");
+            return FsError.of(HostAbi.EEXIST, "File exists");
         }
         directory.children.remove(oldName);
         directory.children.put(newName, target);

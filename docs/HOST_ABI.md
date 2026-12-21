@@ -1,12 +1,12 @@
-# WASM-OS Host ABI v2
+# WASM-OS Host ABI
 
 ## 1. Принципи та конвенції
 
 - **v1 не ламаємо.** Усі 27 поточних `env.*` імпортів і WASI preview1 зберігають назви,
   сигнатури й стару семантику (включно з `-1`, `-2` та `PeripheralDevice.ERR_*`).
   Старий `core.wasm` і далі запускається без змін.
-- **v2 адитивний.** Нові функції мають суфікс `_v2` або нові імена
-  (`abi_version`, `clock_mono_ms`, `sys_power`, `ev_pull`). Суфікс `_v2` потрібен, бо
+- **Розширений набір адитивний.** Нові функції мають суфікс `_ex` або нові імена
+  (`abi_version`, `clock_mono_ms`, `sys_power`, `ev_pull`). Суфікс `_ex` потрібен, бо
   v1-імена `fs_open`, `fd_read`, `fd_write`, `fs_stat`, `fs_readdir`, `fs_mkdir`,
   `fs_unlink`, `fs_rename`, `cwd_get`, `cwd_set`, `sys_exec`, `sys_compile_wat`,
   `dev_info`, `dev_ioctl`, `dev_poll`, `argv` уже зайняті старим контрактом.
@@ -18,9 +18,9 @@
 
 - **Усі errno-константи вже від'ємні**: `ENOENT = -100`, `EBADF = -107`,
   `EBUSY = -119` і т.д.
-- **v2-функції повертають саму константу, а не `-errno`**: якщо сталася помилка
+- **Розширені функції повертають саму константу, а не `-errno`**: якщо сталася помилка
   «немає файлу», функція повертає `-100`, а не `+100` і не `-(-100)`.
-  У Java-коді це `return AbiV2.ENOENT;`; у C-подібному SDK —
+  У Java-коді це `return HostAbi.ENOENT;`; у C-подібному SDK —
   `#define WT_ENOENT (-100)`.
 - **Діапазон `-100..-199` зарезервований виключно під host errno.** Нові host-коди
   додаватимуться всередині цього блоку. Device-specific негативні коди пристроїв
@@ -38,12 +38,20 @@
   `argc == 0` і т.п.), але для ненульової довжини хоста вимагає, щоб `ptr + len`
   вкладався в пам’ять модуля.
 - Невалідний UTF-8 у шляхах та `argv` → `EINVAL`.
-- Загальний порядок для v2: guest-пам’ять (`EFAULT`) → довжина шляху (`ENAMETOOLONG`)
-  → `argc`/`argv` (`E2BIG`) → невалідні аргументи/буфер (`EINVAL`/`ERANGE`) →
-  звернення до ФС (`ENOENT`, `EISDIR`, `ENOTDIR`, `EEXIST`, ...) → пристрій
-  (`ENODEV`, `ENOSYS`, device-specific).
+- **Пріоритет перевірок (єдине правило):**
+  1. Якщо функція приймає шлях: спочатку `path_ptr`/`path_len` (невалідний діапазон →
+     `EFAULT`, `len <= 0` → `EINVAL`, `len > 256` → `ENAMETOOLONG`).
+  2. Якщо функція приймає вихідний/сервісний буфер: спочатку перевіряється, що
+     `cap`/`len` взагалі достатній (для `ev_pull` мінімум 8, для `fs_stat_ex` 16,
+     для `dev_info_ex` 80). Якщо ні — одразу `EINVAL` або `ERANGE` **без** перевірки
+     `ptr`. Якщо `cap` достатній, але `ptr` невалідний — `EFAULT`. Якщо буфер
+     валідний, але конкретні дані/подія не влазять — `ERANGE` (у `ev_pull`,
+     `fs_readdir_ex`, `argv_ex`, `cwd_get_ex`).
+  3. Далі `argc`/`argv` (`EINVAL`/`E2BIG`), інші аргументи (`EINVAL`), звернення до
+     ФС (`ENOENT`, `EISDIR`, `ENOTDIR`, `EEXIST`, ...) і пристроїв (`ENODEV`,
+     `ENOSYS`, device-specific).
 - Конкретні пріоритети зафіксовані нижче в розділах функцій (наприклад:
-  `dev_ioctl_v2` перевіряє аргументи й буфери **до** пошуку пристрою; `fs_stat_v2`
+  `dev_ioctl_ex` перевіряє аргументи й буфери **до** пошуку пристрою; `fs_stat_ex`
   перевіряє вихідний буфер **до** пошуку файлу).
 
 ## 2. Errno
@@ -87,11 +95,11 @@
 | `MAX_IO_CHUNK_BYTES` | `VirtualFileSystem.MAX_FILE_SIZE` = `8 MiB` |
 | Ємність черги подій | `1024` подій (при переповненні відкидається найстаріша) |
 | `MAX_FDS` | `64` |
-| `STAT_V2_SIZE` | `16` байт |
-| `DEV_INFO_V2_SIZE` | `80` байт |
+| `STAT_SIZE` | `16` байт |
+| `DEV_INFO_SIZE` | `80` байт |
 | `DEV_INFO_NAME_MAX` | `64` байти |
 
-## 4. Нові v2-імпорти
+## 4. Нові host-імпорти
 
 | Імпорт | Сигнатура | Повертає / поведінка |
 |---|---|---|
@@ -99,29 +107,29 @@
 | `clock_mono_ms` | `() -> i64` | монотонні мілісекунди від старту сесії; не залежить від системного часу, не зменшується |
 | `sys_power` | `(cmd: i32) -> i32` | `0` = shutdown, `1` = reboot; `0` — запит прийнято; `EINVAL`/`ENOSYS` |
 | `ev_pull` | `(timeout_ms: i32, out_ptr: i32, out_cap: i32) -> i32` | одна сира подія: `>0` байт записано, `0` — таймаут, `<0` — errno |
-| `argv_v2` | `(index: i32, out_ptr: i32, out_cap: i32) -> i32` | байти аргументу або errno; без часткового запису |
-| `fs_open_v2` | `(path_ptr, path_len, flags) -> i32` | `fd >= 0` або errno |
-| `fd_read_v2` | `(fd, out_ptr, len) -> i32` | кількість прочитаних байтів (0 на EOF) або errno; range-read |
-| `fd_write_v2` | `(fd, data_ptr, len) -> i32` | кількість записаних байтів або errno; range-write |
-| `fs_seek_v2` | `(fd, offset: i32, whence: i32) -> i32` | нова позиція або errno |
-| `fd_close_v2` | `(fd) -> i32` | `0` або `EBADF` |
-| `fs_stat_v2` | `(path_ptr, path_len, out_ptr, out_cap) -> i32` | `0` або errno; пише 16-байтну `StatV2` |
-| `fs_readdir_v2` | `(path_ptr, path_len, out_ptr, out_cap) -> i32` | байти newline-списку або errno |
-| `fs_mkdir_v2` | `(path_ptr, path_len) -> i32` | `0` або errno |
-| `fs_unlink_v2` | `(path_ptr, path_len) -> i32` | `0` або errno |
-| `fs_rename_v2` | `(src_ptr, src_len, dst_ptr, dst_len) -> i32` | `0` або errno |
-| `cwd_get_v2` | `(out_ptr, out_cap) -> i32` | байти або errno |
-| `cwd_set_v2` | `(path_ptr, path_len) -> i32` | `0` або errno |
-| `sys_exec_v2` | `(path_ptr, path_len, argv_ptr, argc) -> i32` | `0`, `EINTR`, `ETIMEDOUT`, `ENOENT`, `E2BIG`, `EIO`, `EINVAL`, `EFAULT`, `ENAMETOOLONG` |
-| `sys_compile_wat_v2` | `(src_ptr, src_len, dst_ptr, dst_len, err_ptr, err_cap) -> i32` | `0` або errno; текст помилки NUL-термінований |
-| `dev_info_v2` | `(slot, out_ptr, out_cap) -> i32` | `0` або errno; пише 80-байтну `DevInfoV2` |
-| `dev_ioctl_v2` | `(slot, cmd, req_ptr, req_len, resp_ptr, resp_cap) -> i32` | довжина відповіді або errno |
-| `dev_poll_v2` | `(slot, out_ptr, out_cap) -> i32` | `0` — немає події; `>0` — байти; `<0` — errno |
+| `argv_ex` | `(index: i32, out_ptr: i32, out_cap: i32) -> i32` | байти аргументу або errno; без часткового запису |
+| `fs_open_ex` | `(path_ptr, path_len, flags) -> i32` | `fd >= 0` або errno |
+| `fd_read_ex` | `(fd, out_ptr, len) -> i32` | кількість прочитаних байтів (0 на EOF) або errno; range-read |
+| `fd_write_ex` | `(fd, data_ptr, len) -> i32` | кількість записаних байтів або errno; range-write |
+| `fs_seek_ex` | `(fd, offset: i32, whence: i32) -> i32` | нова позиція або errno |
+| `fd_close_ex` | `(fd) -> i32` | `0` або `EBADF` |
+| `fs_stat_ex` | `(path_ptr, path_len, out_ptr, out_cap) -> i32` | `0` або errno; пише 16-байтну `Stat` |
+| `fs_readdir_ex` | `(path_ptr, path_len, out_ptr, out_cap) -> i32` | байти newline-списку або errno |
+| `fs_mkdir_ex` | `(path_ptr, path_len) -> i32` | `0` або errno |
+| `fs_unlink_ex` | `(path_ptr, path_len) -> i32` | `0` або errno |
+| `fs_rename_ex` | `(src_ptr, src_len, dst_ptr, dst_len) -> i32` | `0` або errno |
+| `cwd_get_ex` | `(out_ptr, out_cap) -> i32` | байти або errno |
+| `cwd_set_ex` | `(path_ptr, path_len) -> i32` | `0` або errno |
+| `sys_exec_ex` | `(path_ptr, path_len, argv_ptr, argc) -> i32` | `0`, `EINTR`, `ETIMEDOUT`, `ENOENT`, `E2BIG`, `EIO`, `EINVAL`, `EFAULT`, `ENAMETOOLONG` |
+| `sys_compile_wat_ex` | `(src_ptr, src_len, dst_ptr, dst_len, err_ptr, err_cap) -> i32` | `0` або errno; текст помилки NUL-термінований |
+| `dev_info_ex` | `(slot, out_ptr, out_cap) -> i32` | `0` або errno; пише 80-байтну `DevInfo` |
+| `dev_ioctl_ex` | `(slot, cmd, req_ptr, req_len, resp_ptr, resp_cap) -> i32` | довжина відповіді або errno |
+| `dev_poll_ex` | `(slot, out_ptr, out_cap) -> i32` | `0` — немає події; `>0` — байти; `<0` — errno |
 
 `argc`, `print`, `dev_count`, `clock_ms`, `sleep_ms` та решта v1-імпортів залишаються
 без змін.
 
-### 4.1. `sys_exec_v2` — формат `argv_ptr`
+### 4.1. `sys_exec_ex` — формат `argv_ptr`
 
 ```
 argv_ptr: ptr до масиву з argc елементів по 4 байти (little-endian i32)
@@ -135,13 +143,19 @@ argv_ptr: ptr до масиву з argc елементів по 4 байти (li
   вказівник має бути ненульовим і вказувати на NUL-термінований UTF-8 рядок;
   сумарна довжина UTF-8 байтів аргументів (без NUL) не має перевищувати `8192`.
   `argv[0]` не підставляється автоматично — викликач сам вирішує, що передати.
+- Ненульовий вказівник `argv[i]` — це C-конвенція `NULL`; це єдиний явний виняток із
+  правила, що offset `0` у WASM є валідною адресою: елемент масиву `argv` зі
+  значенням `0` трактується як невалідний і дає `EFAULT`.
 - `argc < 0` → `EINVAL`.
 - `argc > 32` → `E2BIG`.
 - Вихід за межі guest memory або невалідний вказівник у масиві → `EFAULT`.
-- Не знайдено NUL у межах ліміту аргументу → `E2BIG`.
+- Якщо пошук NUL у рядку впирається в `memory_size` раніше за ліміт аргументу →
+  `EFAULT`; якщо є повне вікно на `MAX_ARGV_BYTES + 1` байт без NUL → `E2BIG`.
 - Перевищення `MAX_EXEC_DEPTH` → `E2BIG`.
 - Програму не знайдено → `ENOENT`.
 - Дитина завершилася помилкою компіляції/виконання/ненульовим WASI exit → `EIO`.
+  У Фазі 1 код виходу WASI зводиться в `EIO`, тому батько поки не відрізняє
+  `exit(1)` від крашу; окремого `wait_status` немає.
 - Дитину перервано Ctrl+C → `EINTR` (батько лишається живим).
 - Дитину зупинив watchdog → `ETIMEDOUT`.
 - Успіх → `0`.
@@ -150,7 +164,19 @@ argv_ptr: ptr до масиву з argc елементів по 4 байти (li
 дескриптори закриваються автоматично при виході з неї (успіх, трап, `EINTR`,
 `ETIMEDOUT`) і не витікають у батьківську таблицю `MAX_FDS = 64`.
 
-### 4.2. `sys_compile_wat_v2`
+**Примітка для SDK:** при `argc == 0` дитина бачить `argv = [path]`; при `argc > 0`
+дитина бачить **рівно** той список, який передав викликач. Якщо SDK хоче, щоб
+`argv[0]` був ім’ям програми, він має передати його першим елементом масиву.
+
+### 4.4. `argv_ex`
+
+- `index < 0` або `index >= argc` → `EINVAL`.
+- `out_cap < 0` → `EINVAL`; невалідний `[out_ptr, out_ptr + out_cap)` → `EFAULT`.
+- Якщо UTF-8 аргументу довший за `out_cap` → `ERANGE` без часткового запису.
+- Інакше копіює байти аргументу без NUL і повертає їх кількість (`0` для порожнього
+  аргументу).
+
+### 4.2. `sys_compile_wat_ex`
 
 - Джерело й призначення — шляхи до `.wat`/файлу призначення в межах `MAX_PATH_BYTES`.
 - Джерело читається цілком; максимальний розмір — `VirtualFileSystem.MAX_FILE_SIZE`
@@ -195,7 +221,8 @@ u8  padding[0..3];      // нулі
 
 Правила:
 
-- `out_cap < 8` → `EINVAL`; невалідний діапазон `[out_ptr, out_ptr + out_cap)` → `EFAULT`.
+- Пріоритет: `out_cap < 8` → `EINVAL` одразу (навіть якщо `out_ptr` невалідний);
+  інакше невалідний діапазон `[out_ptr, out_ptr + out_cap)` → `EFAULT`.
 - Буфер розміром `MAX_EVENT_BYTES = 4104` гарантовано вміщає будь-яку одну подію.
 - `timeout_ms == 0` — неблокуючий, watchdog не скидає й не сповільнює;
   `timeout_ms > 0` — чекати до таймауту; `timeout_ms < 0` — чекати нескінченно
@@ -218,7 +245,7 @@ u8  padding[0..3];      // нулі
 
 ## 5. Бінарні структури
 
-### `StatV2` — 16 байт
+### `Stat` — 16 байт
 
 ```text
 offset 0:  u64 size      // розмір файлу; 0 для теки
@@ -227,12 +254,12 @@ offset 12: u32 reserved  // 0
 ```
 
 `WRITABLE` обчислюється через `ComputerFilesystem.isWritable(resolvedPath)`.
-`fs_stat_v2` перевіряє `out_cap >= 16` (`ERANGE`), потім `out_ptr` (`EFAULT`), і
+`fs_stat_ex` перевіряє `out_cap >= 16` (`ERANGE`), потім `out_ptr` (`EFAULT`), і
 лише потім шукає файл (`ENOENT`). Тобто для відсутнього файлу з `out_cap < 16`
 повертається `ERANGE`, а для невалідного path-вказівника з будь-яким `out_cap` —
 `EFAULT`.
 
-### `DevInfoV2` — 80 байт
+### `DevInfo` — 80 байт
 
 ```text
 offset 0:  u32 type      // PeripheralDevice.TYPE_*
@@ -244,17 +271,17 @@ offset 16: u8  name[64]  // UTF-8, решта нулі
 
 `name` обрізається до 64 UTF-8 байт без розриву символу (пропускаються
 continuation-байти `(b & 0xC0) == 0x80`); `name_len` містить фактичну кількість
-байтів. `dev_info_v2` перевіряє буфер `out_cap >= 80` (`ERANGE`) і `out_ptr`
+байтів. `dev_info_ex` перевіряє буфер `out_cap >= 80` (`ERANGE`) і `out_ptr`
 (`EFAULT`) **до** пошуку пристрою, тому для невалідного `slot` із замалим буфером
 повертається `ERANGE`, а не `ENODEV`.
 
 ## 6. Файлова система та дескриптори
 
-### 6.1. Пристрійна шина (`dev_info_v2`, `dev_ioctl_v2`, `dev_poll_v2`)
+### 6.1. Шина пристроїв (`dev_info_ex`, `dev_ioctl_ex`, `dev_poll_ex`)
 
-Бінарний формат `DevInfoV2` описано в розділі 5.
-- `dev_info_v2` → `ENODEV`, якщо слота немає.
-- `dev_ioctl_v2` / `dev_poll_v2`: спочатку перевіряються аргументи й буфери
+Бінарний формат `DevInfo` описано в розділі 5.
+- `dev_info_ex` → `ENODEV`, якщо слота немає.
+- `dev_ioctl_ex` / `dev_poll_ex`: спочатку перевіряються аргументи й буфери
   (`EINVAL`/`EFAULT`), **потім** наявність пристрою (`ENODEV`), потім виклик
   пристрою. Generic-коди `PeripheralDevice.ERR_*` мапляться:
   `ERR_NO_DEVICE (-1) -> ENODEV (-114)`,
@@ -262,10 +289,10 @@ continuation-байти `(b & 0xC0) == 0x80`); `name_len` містить фак�
   `ERR_BUFFER_TOO_SMALL (-3) -> ERANGE (-117)`,
   `ERR_INVALID_ARG (-4) -> EINVAL (-106)`.
   Інші негативні коди (наприклад, `-10..-13` у `NetDevice`) повертаються як є.
-  `dev_poll_v2` повертає `0`, якщо подій немає; при `ERANGE` подія лишається в черзі.
-  `dev_ioctl_v2` повертає довжину відповіді або errno.
+  `dev_poll_ex` повертає `0`, якщо подій немає; при `ERANGE` подія лишається в черзі.
+  `dev_ioctl_ex` повертає довжину відповіді або errno.
 
-### 6.2. `fs_open_v2`
+### 6.2. `fs_open_ex`
 
 Прапорці: `READ=1`, `WRITE=2`, `CREATE=4`, `TRUNC=8`, `APPEND=16`.
 
@@ -278,15 +305,15 @@ continuation-байти `(b & 0xC0) == 0x80`); `name_len` містить фак�
 - `CREATE` на наявному файлі нічого не робить; `TRUNC` обрізає файл до 0.
 - `APPEND`: **кожен запис ігнорує `seek` і йде в кінець файлу**; позиція
   дескриптора після запису стає новим кінцем файлу. `seek` все ще змінює позицію
-  для `fd_read_v2`.
+  для `fd_read_ex`.
 - v1 `fs_open` зберігає стару, м’якшу семантику прапорців.
 
-### 6.3. `fd_read_v2` / `fd_write_v2`
+### 6.3. `fd_read_ex` / `fd_write_ex`
 
 - `len < 0` → `EINVAL`; невалідний діапазон guest-пам’яті → `EFAULT`;
   `len > MAX_IO_CHUNK_BYTES` (8 MiB) → `EINVAL` (без часткового виконання).
 - `len == 0`: перевіряється лише коректність `fd` і прав доступу; повертається `0`
-  (для `fd_read_v2`) або `0` записаних байтів (для `fd_write_v2`).
+  (для `fd_read_ex`) або `0` записаних байтів (для `fd_write_ex`).
   `ptr == 0` при `len == 0` дозволений.
 - Читання: повертає кількість прочитаних байтів; `0` на EOF або при `len == 0`.
   Позиція зсувається на кількість прочитаних байтів. Помилка backing-файлу
@@ -295,40 +322,43 @@ continuation-байти `(b & 0xC0) == 0x80`); `name_len` містить фак�
   довжину. Запис за EOF створює нульовий проміжок; перевищення `MAX_FILE_SIZE`
   → `EFBIG`, нестача місця → `ENOSPC`, read-only → `EROFS`.
 - Реалізація не виділяє тимчасовий масив розміром до 8 MiB на кожен виклик:
-  `fd_read_v2`/`fd_write_v2` стрімлять даними чанками по 64 KiB через
+  `fd_read_ex`/`fd_write_ex` стрімлять даними чанками по 64 KiB через
   `VirtualFileSystem`/`ComputerFilesystem` range-I/O API. v1 `fd_read`/`fd_write`
   використовують ту саму range-основу, але повертають старі `-1`/кількість байтів.
 
-### 6.4. `fs_seek_v2`
+### 6.4. `fs_seek_ex`
 
 - `offset` — знаковий `i32`; `whence`: `SEEK_SET=0`, `SEEK_CUR=1`, `SEEK_END=2`.
 - `offset` може бути від’ємним для `SEEK_CUR`/`SEEK_END`, якщо результат не
   від’ємний; інакше `EINVAL`.
-- `seek` за EOF дозволений (повертає нову позицію); наступний `fd_read_v2` поверне
-  `0`, а `fd_write_v2` створить нульовий проміжок (у межах `MAX_FILE_SIZE`).
-- Результат — `i32`; хоча `StatV2.size` — `u64`, максимальний файл 8 MiB, тож
+- `seek` за EOF дозволений (повертає нову позицію); наступний `fd_read_ex` поверне
+  `0`, а `fd_write_ex` створить нульовий проміжок (у межах `MAX_FILE_SIZE`).
+- Результат — `i32`; хоча `Stat.size` — `u64`, максимальний файл 8 MiB, тож
   цього достатньо. Якщо нова позиція перевищує `Integer.MAX_VALUE` → `EFBIG`.
 - Невалідний `fd` → `EBADF`.
 
-### 6.5. `fs_readdir_v2`
+### 6.5. `fs_readdir_ex`
 
 - Повертає newline-список відсортований за іменем (як `VirtualFileSystem.list`).
 - Кожен запис завершується `\n`, включно з останнім (фінальний newline є).
 - **Теки позначаються суфіксом `/`** (`sub/`), файли — без суфікса. Це дозволяє
-  оболонці не робити `fs_stat_v2` на кожен запис. Імена файлів не можуть містити
+  оболонці не робити `fs_stat_ex` на кожен запис. Імена файлів не можуть містити
   `/` і `\n` (дозволені символи `A-Z a-z 0-9 _ - . +`), тому маркер однозначний.
+- Перевірено по валідатору: `VirtualFileSystem.isValidName` (і десеріалізація
+  образу в `VirtualFileSystem.deserialize`) дозволяє лише `A-Z a-z 0-9 _ - . +`,
+  довжина 1..32; пробіли, кирилиця, `/`, `\n` неможливі.
 - Порожня тека → `0` байт і повернене значення `0`.
 - Відсутній шлях → `ENOENT`; файл замість теки → `ENOTDIR`.
 - Якщо список не влазить у `out_cap` → `ERANGE` **без часткового запису**.
 - v1 `fs_readdir` не змінений: повертає прості імена без `/`.
 
-### 6.6. `fs_mkdir_v2`, `fs_unlink_v2`, `fs_rename_v2`
+### 6.6. `fs_mkdir_ex`, `fs_unlink_ex`, `fs_rename_ex`
 
-- `fs_mkdir_v2`: створює одну теку (без `-p`); якщо вже існує → `EEXIST`;
+- `fs_mkdir_ex`: створює одну теку (без `-p`); якщо вже існує → `EEXIST`;
   немає батьківської теки → `ENOENT`; read-only → `EROFS`; заповнено → `ENOSPC`.
-- `fs_unlink_v2`: видаляє файл або порожню теку; непорожня тека → `ENOTEMPTY`;
+- `fs_unlink_ex`: видаляє файл або порожню теку; непорожня тека → `ENOTEMPTY`;
   немає → `ENOENT`; корінь mount/`/tmp` → `EBUSY`; система → `EROFS`.
-- `fs_rename_v2`: семантика `ComputerFilesystem.move`:
+- `fs_rename_ex`: семантика `ComputerFilesystem.move`:
   - якщо призначення — наявна тека, джерело переноситься всередину неї з власним
     іменем;
   - якщо призначення — наявний файл, він **перезаписується** (copy + delete);
@@ -336,21 +366,24 @@ continuation-байти `(b & 0xC0) == 0x80`); `name_len` містить фак�
   - між різними монтуваннями працює через копіювання й видалення (не атомарне);
   - відсутнє джерело/батьківська тека → `ENOENT`; read-only джерело → `EROFS`;
   - корінь mount → `EBUSY`; нестача місця → `ENOSPC`.
+  - оскільки перезапис виконується як copy + delete, на майже повному диску
+    операція тимчасово потребує місця під копію і може повернути `ENOSPC`, навіть
+    якщо після видалення джерела місця вистачило б.
 
 ## 7. Процеси, watchdog, переривання, живлення
 
 ### 7.1. Процеси
 
-- Кожен процес у дереві `sys_exec`/`sys_exec_v2` має власний `RunGuard` і власний запис
+- Кожен процес у дереві `sys_exec`/`sys_exec_ex` має власний `RunGuard` і власний запис
   у watchdog. Спільними лишаються ФС, `cwd`, fd-таблиця, пристрої, черга подій і сесія.
-- `MAX_EXEC_DEPTH = 4` (top-level — depth 0); перевищення → `E2BIG` у `sys_exec_v2`
+- `MAX_EXEC_DEPTH = 4` (top-level — depth 0); перевищення → `E2BIG` у `sys_exec_ex`
   (v1 `sys_exec` зберігає старий `-1`).
 - root cancel (power off / reboot / generation change) скасовує все дерево.
 
 ### 7.2. Ctrl+C / `ExecutionSession.interrupt()`
 
 - **Якщо є активна дитина:** скасовується тільки найглибша активна дитина
-  (`CancelReason.INTERRUPTED`); її потік переривається. Батьківський `sys_exec_v2`
+  (`CancelReason.INTERRUPTED`); її потік переривається. Батьківський `sys_exec_ex`
   повертає `EINTR` (`-110`), і батько продовжує роботу.
 - **Якщо активної дитини немає:** top-level процес не вбивається; у `ExecutionSession`
   встановлюється невитіснюваний прапорець `interruptPending`. Наступний `ev_pull`
@@ -366,9 +399,9 @@ continuation-байти `(b & 0xC0) == 0x80`); `name_len` містить фак�
 
 - Ліміт: `CPU_SPIN_LIMIT_MS = 5000` мс **накопиченого активного** часу на один процес.
 - Поки процес виконується, минулий час додається до його накопиченого бюджету.
-- У блокувальних host-викликах (`ev_pull(timeout_ms != 0)`, `sleep_ms(ms > 0)`,
-  очікування дочірнього `sys_exec`/`sys_exec_v2`) watchdog **ставиться на паузу**:
-  час блокування не додається. При поверненні застосовується leaky-bucket формула:
+- У блокувальних host-викликах (`ev_pull(timeout_ms != 0)`, `sleep_ms(ms > 0)`)
+  watchdog **ставиться на паузу**: час блокування не додається. При поверненні
+  застосовується leaky-bucket формула:
   `accumulated = max(0, accumulated - blockedDuration)`.
   Тому:
   - `sleep_ms(1)` / `ev_pull(1)` **не обнуляють** бюджет: цикл
@@ -377,13 +410,25 @@ continuation-байти `(b & 0xC0) == 0x80`); `name_len` містить фак�
     блокування ~0, тож бюджет теж не скидається;
   - довгий сон/очікування подій дренує накопичений час до нуля, тому довгоживучий
     `init.wasm`, який переважно спить в `ev_pull`, не вбивається.
+- Очікування дочірнього `sys_exec`/`sys_exec_ex` — окремий випадок: watchdog батька
+  ставиться на паузу **без дренування** накопиченого бюджету (`resumeKeepingBudget`).
+  Час очікування не додається, але запуск дитини не обнуляє залишок бюджету батька.
+  Дитина має власний свіжий бюджет `5 s`; тому послідовність «батько спалив 4,9 s →
+  запустив дитину → повернувся» не дає батькові нового повного бюджету, а кожна
+  дитина окремо обмежена своїми 5 s.
 - `ev_pull(0)` і `sleep_ms(0)` не є yield-ом і не змінюють бюджет.
 - При перевищенні ліміту скасовується **тільки цей процес** з
   `CancelReason.TIMED_OUT` і переривається його потік. Для дитини батько отримує
   `ETIMEDOUT`; для top-level запуск завершується з `RunResult.timedOut() == true`.
 - Фіксований `MAX_PROGRAM_MILLIS = 10_000` у `ComputerCaseBlockEntity` прибрано.
   Старі v1-програми (включно з `core.wasm`) теж отримують ліміт 5 s активного
-  CPU-часу замість 10 s wall-clock.
+  CPU-часу замість 10 s wall-clock. Жоден наявний v1-тест не спирався на
+  wall-clock ліміт; повний набір тестів проходить.
+- Зупинка щільного `while (1) {}` через `Thread.interrupt()` перевірена тестами
+  (`ComputerRuntimeTest.stopsExecutingWhenThreadIsInterrupted`,
+  `RuntimeSafetyTest.generationAdvanceStopsRunningProgramAndItsOutput`,
+  `ExecutionWatchdogTest.timesOutContinuousCpuSpin`): Chicory зупиняє інтерпретацію
+  після переривання потоку.
 
 ### 7.4. Живлення та годинник
 
@@ -416,7 +461,7 @@ continuation-байти `(b & 0xC0) == 0x80`); `name_len` містить фак�
 
 ## 9. Зарезервовано на Фазу 2
 
-Наступні елементи вважаються частиною майбутнього розширення ABI v2 і **не реалізовані**
+Наступні елементи вважаються частиною майбутнього розширення Host ABI і **не реалізовані**
 у Фазі 1:
 
 - `env.gpu_*`: `size`, `set_fg`, `set_bg`, `set_text`, `fill`, `copy`, `set_cursor`;
@@ -426,4 +471,4 @@ continuation-байти `(b & 0xC0) == 0x80`); `name_len` містить фак�
   `interrupt`), розділення `Ctrl+C` і `Ctrl+Shift+C`.
 
 Назви `env.gpu_*` зарезервовані; їхні точні сигнатури будуть зафіксовані окремим
-розділом у Фазі 2 без зміни вже реалізованих v1/v2-імпортів.
+розділом у Фазі 2 без зміни вже реалізованих v1 та розширених імпортів.

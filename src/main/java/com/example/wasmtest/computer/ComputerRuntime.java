@@ -79,9 +79,9 @@ import java.util.function.Consumer;
  * </ul>
  * WASI preview1 imports are available as well.
  *
- * <p>ABI v2 is additive on top of this v1 set; the contract and the complete list of
+ * <p>Host ABI is additive on top of this v1 set; the contract and the complete list of
  * {@code abi_version}, {@code clock_mono_ms}, {@code sys_power}, {@code ev_pull} and
- * {@code *_v2} imports live in {@code docs/ABI_V2.md}.</p>
+ * {@code *_ex} imports live in {@code docs/HOST_ABI.md}.</p>
  *
  * <p>Every program runs with an explicit WASM memory page limit derived from installed
  * RAM and the server {@code maxRam} setting, and every host import is gated by a
@@ -802,11 +802,11 @@ public final class ComputerRuntime {
             });
         });
 
-        // ---- ABI v2 host imports (additive; every v1 import above stays untouched) ----
+        // ---- Host ABI host imports (additive; every v1 import above stays untouched) ----
 
         HostFunction abiVersion = host("abi_version", none, i32, (instance, args) -> {
             guard.requireActive();
-            return new long[]{AbiV2.ABI_VERSION};
+            return new long[]{HostAbi.ABI_VERSION};
         });
 
         HostFunction clockMonoMs = host("clock_mono_ms", none, i64, (instance, args) -> {
@@ -824,11 +824,11 @@ public final class ComputerRuntime {
             int timeoutMs = (int) args[0];
             int outPtr = (int) args[1];
             int outCap = (int) args[2];
-            if (outCap < AbiV2.EVENT_HEADER_SIZE) {
-                return new long[]{AbiV2.EINVAL};
+            if (outCap < HostAbi.EVENT_HEADER_SIZE) {
+                return new long[]{HostAbi.EINVAL};
             }
             if (!rangeValid(instance, outPtr, outCap)) {
-                return new long[]{AbiV2.EFAULT};
+                return new long[]{HostAbi.EFAULT};
             }
             boolean blocking = timeoutMs != 0;
             if (blocking) {
@@ -844,7 +844,7 @@ public final class ComputerRuntime {
                 if (pull.status() == EventQueue.PULL_TIMEOUT) {
                     return new long[]{0};
                 }
-                return new long[]{pull.status() < 0 ? pull.status() : AbiV2.ERANGE};
+                return new long[]{pull.status() < 0 ? pull.status() : HostAbi.ERANGE};
             } finally {
                 if (blocking) {
                     context.session.watchdog().resume(guard);
@@ -852,24 +852,24 @@ public final class ComputerRuntime {
             }
         });
 
-        HostFunction argvV2 = host("argv_v2", p3, i32, (instance, args) -> {
+        HostFunction argvEx = host("argv_ex", p3, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 int index = (int) args[0];
                 int outPtr = (int) args[1];
                 int outCap = (int) args[2];
                 if (index < 0 || index >= arguments.size()) {
-                    return new long[]{AbiV2.EINVAL};
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (outCap < 0) {
-                    return new long[]{AbiV2.EINVAL};
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (!rangeValid(instance, outPtr, outCap)) {
-                    return new long[]{AbiV2.EFAULT};
+                    return new long[]{HostAbi.EFAULT};
                 }
                 byte[] bytes = arguments.get(index).getBytes(StandardCharsets.UTF_8);
                 if (bytes.length > outCap) {
-                    return new long[]{AbiV2.ERANGE};
+                    return new long[]{HostAbi.ERANGE};
                 }
                 if (bytes.length > 0) {
                     instance.memory().write(outPtr, bytes);
@@ -878,32 +878,32 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction fsOpenV2 = host("fs_open_v2", p3, i32, (instance, args) -> {
+        HostFunction fsOpenEx = host("fs_open_ex", p3, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
                 if (path.error() != 0) {
                     return new long[]{path.error()};
                 }
-                FdTable.OpenResult result = context.fds.openResultV2(path.value(), (int) args[2], guard);
+                FdTable.OpenResult result = context.fds.openResultEx(path.value(), (int) args[2], guard);
                 return new long[]{result.ok() ? result.fd() : result.error().code()};
             });
         });
 
-        HostFunction fdReadV2 = host("fd_read_v2", p3, i32, (instance, args) -> {
+        HostFunction fdReadEx = host("fd_read_ex", p3, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 int fd = (int) args[0];
                 int outPtr = (int) args[1];
                 int len = (int) args[2];
                 if (len < 0) {
-                    return new long[]{AbiV2.EINVAL};
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (!rangeValid(instance, outPtr, len)) {
-                    return new long[]{AbiV2.EFAULT};
+                    return new long[]{HostAbi.EFAULT};
                 }
-                if (len > AbiV2.MAX_IO_CHUNK_BYTES) {
-                    return new long[]{AbiV2.EINVAL};
+                if (len > HostAbi.MAX_IO_CHUNK_BYTES) {
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (len == 0) {
                     FdTable.ReadIntoResult result = context.fds.readInto(fd, new byte[0], 0, 0);
@@ -930,20 +930,20 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction fdWriteV2 = host("fd_write_v2", p3, i32, (instance, args) -> {
+        HostFunction fdWriteEx = host("fd_write_ex", p3, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 int fd = (int) args[0];
                 int dataPtr = (int) args[1];
                 int len = (int) args[2];
                 if (len < 0) {
-                    return new long[]{AbiV2.EINVAL};
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (!rangeValid(instance, dataPtr, len)) {
-                    return new long[]{AbiV2.EFAULT};
+                    return new long[]{HostAbi.EFAULT};
                 }
-                if (len > AbiV2.MAX_IO_CHUNK_BYTES) {
-                    return new long[]{AbiV2.EINVAL};
+                if (len > HostAbi.MAX_IO_CHUNK_BYTES) {
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (len == 0) {
                     FdTable.WriteResult result = context.fds.writeResult(fd, new byte[0]);
@@ -966,7 +966,7 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction fsSeekV2 = host("fs_seek_v2", p3, i32, (instance, args) -> {
+        HostFunction fsSeekEx = host("fs_seek_ex", p3, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 FdTable.SeekResult result =
@@ -975,13 +975,13 @@ public final class ComputerRuntime {
                     return new long[]{result.error().code()};
                 }
                 if (result.position() > Integer.MAX_VALUE) {
-                    return new long[]{AbiV2.EFBIG};
+                    return new long[]{HostAbi.EFBIG};
                 }
                 return new long[]{(int) result.position()};
             });
         });
 
-        HostFunction fdCloseV2 = host("fd_close_v2", p1, i32, (instance, args) -> {
+        HostFunction fdCloseEx = host("fd_close_ex", p1, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 FsError error = context.fds.closeResult((int) args[0]);
@@ -989,7 +989,7 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction fsStatV2 = host("fs_stat_v2", p4, i32, (instance, args) -> {
+        HostFunction fsStatEx = host("fs_stat_ex", p4, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
@@ -998,21 +998,21 @@ public final class ComputerRuntime {
                 }
                 int outPtr = (int) args[2];
                 int outCap = (int) args[3];
-                if (outCap < AbiV2.STAT_V2_SIZE) {
-                    return new long[]{AbiV2.ERANGE};
+                if (outCap < HostAbi.STAT_SIZE) {
+                    return new long[]{HostAbi.ERANGE};
                 }
-                if (!rangeValid(instance, outPtr, AbiV2.STAT_V2_SIZE)) {
-                    return new long[]{AbiV2.EFAULT};
+                if (!rangeValid(instance, outPtr, HostAbi.STAT_SIZE)) {
+                    return new long[]{HostAbi.EFAULT};
                 }
                 if (!filesystem.exists(path.value())) {
-                    return new long[]{AbiV2.ENOENT};
+                    return new long[]{HostAbi.ENOENT};
                 }
                 boolean directory = filesystem.isDirectory(path.value());
                 int size = directory ? 0 : filesystem.size(path.value());
                 boolean writable = filesystem.isWritable(path.value());
-                int flags = (directory ? AbiV2.STAT_FLAG_IS_DIR : 0)
-                        | (writable ? AbiV2.STAT_FLAG_WRITABLE : 0);
-                byte[] encoded = ByteBuffer.allocate(AbiV2.STAT_V2_SIZE)
+                int flags = (directory ? HostAbi.STAT_FLAG_IS_DIR : 0)
+                        | (writable ? HostAbi.STAT_FLAG_WRITABLE : 0);
+                byte[] encoded = ByteBuffer.allocate(HostAbi.STAT_SIZE)
                         .order(ByteOrder.LITTLE_ENDIAN)
                         .putLong(size)
                         .putInt(flags)
@@ -1023,7 +1023,7 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction fsReaddirV2 = host("fs_readdir_v2", p4, i32, (instance, args) -> {
+        HostFunction fsReaddirEx = host("fs_readdir_ex", p4, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
@@ -1033,20 +1033,20 @@ public final class ComputerRuntime {
                 int outPtr = (int) args[2];
                 int outCap = (int) args[3];
                 if (outCap < 0) {
-                    return new long[]{AbiV2.EINVAL};
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (!rangeValid(instance, outPtr, outCap)) {
-                    return new long[]{AbiV2.EFAULT};
+                    return new long[]{HostAbi.EFAULT};
                 }
                 if (!filesystem.exists(path.value())) {
-                    return new long[]{AbiV2.ENOENT};
+                    return new long[]{HostAbi.ENOENT};
                 }
                 if (!filesystem.isDirectory(path.value())) {
-                    return new long[]{AbiV2.ENOTDIR};
+                    return new long[]{HostAbi.ENOTDIR};
                 }
                 List<VirtualFileSystem.Entry> entries = filesystem.list(path.value());
                 if (entries == null) {
-                    return new long[]{AbiV2.ENOENT};
+                    return new long[]{HostAbi.ENOENT};
                 }
                 StringBuilder text = new StringBuilder();
                 for (VirtualFileSystem.Entry entry : entries) {
@@ -1058,7 +1058,7 @@ public final class ComputerRuntime {
                 }
                 byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
                 if (bytes.length > outCap) {
-                    return new long[]{AbiV2.ERANGE};
+                    return new long[]{HostAbi.ERANGE};
                 }
                 if (bytes.length > 0) {
                     instance.memory().write(outPtr, bytes);
@@ -1067,7 +1067,7 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction fsMkdirV2 = host("fs_mkdir_v2", p2, i32, (instance, args) -> {
+        HostFunction fsMkdirEx = host("fs_mkdir_ex", p2, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
@@ -1079,7 +1079,7 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction fsUnlinkV2 = host("fs_unlink_v2", p2, i32, (instance, args) -> {
+        HostFunction fsUnlinkEx = host("fs_unlink_ex", p2, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
@@ -1091,7 +1091,7 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction fsRenameV2 = host("fs_rename_v2", p4, i32, (instance, args) -> {
+        HostFunction fsRenameEx = host("fs_rename_ex", p4, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 GuestString source = readPathString(instance, (int) args[0], (int) args[1]);
@@ -1107,20 +1107,20 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction cwdGetV2 = host("cwd_get_v2", p2, i32, (instance, args) -> {
+        HostFunction cwdGetEx = host("cwd_get_ex", p2, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 int outPtr = (int) args[0];
                 int outCap = (int) args[1];
                 if (outCap < 0) {
-                    return new long[]{AbiV2.EINVAL};
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (!rangeValid(instance, outPtr, outCap)) {
-                    return new long[]{AbiV2.EFAULT};
+                    return new long[]{HostAbi.EFAULT};
                 }
                 byte[] bytes = filesystem.cwd().getBytes(StandardCharsets.UTF_8);
                 if (bytes.length > outCap) {
-                    return new long[]{AbiV2.ERANGE};
+                    return new long[]{HostAbi.ERANGE};
                 }
                 if (bytes.length > 0) {
                     instance.memory().write(outPtr, bytes);
@@ -1129,7 +1129,7 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction cwdSetV2 = host("cwd_set_v2", p2, i32, (instance, args) -> {
+        HostFunction cwdSetEx = host("cwd_set_ex", p2, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
@@ -1141,10 +1141,10 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction sysExecV2 = host("sys_exec_v2", p4, i32, (instance, args) -> {
+        HostFunction sysExecEx = host("sys_exec_ex", p4, i32, (instance, args) -> {
             guard.requireActive();
             if (depth >= MAX_EXEC_DEPTH) {
-                return new long[]{AbiV2.E2BIG};
+                return new long[]{HostAbi.E2BIG};
             }
             GuestString path = guard.call(() -> readPathString(instance, (int) args[0], (int) args[1]));
             if (path.error() != 0) {
@@ -1153,10 +1153,10 @@ public final class ComputerRuntime {
             int argvPtr = (int) args[2];
             int argCount = (int) args[3];
             if (argCount < 0) {
-                return new long[]{AbiV2.EINVAL};
+                return new long[]{HostAbi.EINVAL};
             }
-            if (argCount > AbiV2.MAX_ARGC) {
-                return new long[]{AbiV2.E2BIG};
+            if (argCount > HostAbi.MAX_ARGC) {
+                return new long[]{HostAbi.E2BIG};
             }
             List<String> childArgs = new ArrayList<>();
             if (argCount > 0) {
@@ -1171,19 +1171,19 @@ public final class ComputerRuntime {
             }
             byte[] childCode = guard.call(() -> filesystem.readFileOrRom(path.value()));
             if (childCode == null) {
-                return new long[]{AbiV2.ENOENT};
+                return new long[]{HostAbi.ENOENT};
             }
             RunResult child = executeChild(path.value(), childCode, childArgs, context, depth, guard);
             if (!guard.isActive()) {
                 guard.requireActive();
             }
             if (child.interrupted()) {
-                return new long[]{child.timedOut() ? AbiV2.ETIMEDOUT : AbiV2.EINTR};
+                return new long[]{child.timedOut() ? HostAbi.ETIMEDOUT : HostAbi.EINTR};
             }
-            return new long[]{child.ok() ? 0 : AbiV2.EIO};
+            return new long[]{child.ok() ? 0 : HostAbi.EIO};
         });
 
-        HostFunction sysCompileWatV2 = host("sys_compile_wat_v2", p6, i32, (instance, args) -> {
+        HostFunction sysCompileWatEx = host("sys_compile_wat_ex", p6, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 GuestString source = readPathString(instance, (int) args[0], (int) args[1]);
@@ -1197,32 +1197,32 @@ public final class ComputerRuntime {
                 int errPtr = (int) args[4];
                 int errCap = (int) args[5];
                 if (errCap < 0) {
-                    return new long[]{AbiV2.EINVAL};
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (errCap > 0 && !rangeValid(instance, errPtr, errCap)) {
-                    return new long[]{AbiV2.EFAULT};
+                    return new long[]{HostAbi.EFAULT};
                 }
                 byte[] sourceBytes = filesystem.readFileOrRom(source.value());
                 if (sourceBytes == null) {
                     writeErrorText(instance, errPtr, errCap, "not found: " + source.value());
-                    return new long[]{AbiV2.ENOENT};
+                    return new long[]{HostAbi.ENOENT};
                 }
                 if (sourceBytes.length > VirtualFileSystem.MAX_FILE_SIZE) {
                     writeErrorText(instance, errPtr, errCap,
                             "source too large (max " + VirtualFileSystem.MAX_FILE_SIZE + " bytes)");
-                    return new long[]{AbiV2.EFBIG};
+                    return new long[]{HostAbi.EFBIG};
                 }
                 byte[] wasm;
                 try {
                     wasm = Wat2Wasm.parse(new String(sourceBytes, StandardCharsets.UTF_8));
                 } catch (Throwable t) {
                     writeErrorText(instance, errPtr, errCap, shortMessage(t));
-                    return new long[]{AbiV2.EINVAL};
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (wasm.length > VirtualFileSystem.MAX_FILE_SIZE) {
                     writeErrorText(instance, errPtr, errCap,
                             "compiled module too large (max " + VirtualFileSystem.MAX_FILE_SIZE + " bytes)");
-                    return new long[]{AbiV2.EFBIG};
+                    return new long[]{HostAbi.EFBIG};
                 }
                 FsError error = filesystem.writeFileResult(destination.value(), wasm);
                 if (error != null) {
@@ -1233,27 +1233,27 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction devInfoV2 = host("dev_info_v2", p3, i32, (instance, args) -> {
+        HostFunction devInfoEx = host("dev_info_ex", p3, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 int slot = (int) args[0];
                 int outPtr = (int) args[1];
                 int outCap = (int) args[2];
-                if (outCap < AbiV2.DEV_INFO_V2_SIZE) {
-                    return new long[]{AbiV2.ERANGE};
+                if (outCap < HostAbi.DEV_INFO_SIZE) {
+                    return new long[]{HostAbi.ERANGE};
                 }
-                if (!rangeValid(instance, outPtr, AbiV2.DEV_INFO_V2_SIZE)) {
-                    return new long[]{AbiV2.EFAULT};
+                if (!rangeValid(instance, outPtr, HostAbi.DEV_INFO_SIZE)) {
+                    return new long[]{HostAbi.EFAULT};
                 }
                 PeripheralDevice device = slot >= 0 && slot < context.devices.size()
                         ? context.devices.get(slot) : null;
                 if (device == null) {
-                    return new long[]{AbiV2.ENODEV};
+                    return new long[]{HostAbi.ENODEV};
                 }
                 String name = device.name() == null ? "" : device.name();
-                byte[] nameBytes = EditorLimits.truncateUtf8(name, AbiV2.DEV_INFO_NAME_MAX)
+                byte[] nameBytes = EditorLimits.truncateUtf8(name, HostAbi.DEV_INFO_NAME_MAX)
                         .getBytes(StandardCharsets.UTF_8);
-                ByteBuffer buffer = ByteBuffer.allocate(AbiV2.DEV_INFO_V2_SIZE)
+                ByteBuffer buffer = ByteBuffer.allocate(HostAbi.DEV_INFO_SIZE)
                         .order(ByteOrder.LITTLE_ENDIAN);
                 buffer.putInt(device.typeId());
                 buffer.putInt(device.abiVersion());
@@ -1265,7 +1265,7 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction devIoctlV2 = host("dev_ioctl_v2", p6, i32, (instance, args) -> {
+        HostFunction devIoctlEx = host("dev_ioctl_ex", p6, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 int slot = (int) args[0];
@@ -1275,16 +1275,16 @@ public final class ComputerRuntime {
                 int respPtr = (int) args[4];
                 int respCap = (int) args[5];
                 if (reqLen < 0 || respCap < 0 || respCap > EditorLimits.MAX_BYTES) {
-                    return new long[]{AbiV2.EINVAL};
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (!rangeValid(instance, reqPtr, reqLen)
                         || !rangeValid(instance, respPtr, respCap)) {
-                    return new long[]{AbiV2.EFAULT};
+                    return new long[]{HostAbi.EFAULT};
                 }
                 PeripheralDevice device = slot >= 0 && slot < context.devices.size()
                         ? context.devices.get(slot) : null;
                 if (device == null) {
-                    return new long[]{AbiV2.ENODEV};
+                    return new long[]{HostAbi.ENODEV};
                 }
                 byte[] request = reqLen == 0 ? new byte[0] : instance.memory().readBytes(reqPtr, reqLen);
                 byte[] response = new byte[respCap];
@@ -1293,7 +1293,7 @@ public final class ComputerRuntime {
                     return new long[]{mapDeviceError(len)};
                 }
                 if (len > respCap) {
-                    return new long[]{AbiV2.ERANGE};
+                    return new long[]{HostAbi.ERANGE};
                 }
                 if (len > 0) {
                     instance.memory().write(respPtr, Arrays.copyOf(response, len));
@@ -1302,22 +1302,22 @@ public final class ComputerRuntime {
             });
         });
 
-        HostFunction devPollV2 = host("dev_poll_v2", p3, i32, (instance, args) -> {
+        HostFunction devPollEx = host("dev_poll_ex", p3, i32, (instance, args) -> {
             guard.requireActive();
             return guard.call(() -> {
                 int slot = (int) args[0];
                 int outPtr = (int) args[1];
                 int outCap = (int) args[2];
                 if (outCap < 0 || outCap > EditorLimits.MAX_BYTES) {
-                    return new long[]{AbiV2.EINVAL};
+                    return new long[]{HostAbi.EINVAL};
                 }
                 if (!rangeValid(instance, outPtr, outCap)) {
-                    return new long[]{AbiV2.EFAULT};
+                    return new long[]{HostAbi.EFAULT};
                 }
                 PeripheralDevice device = slot >= 0 && slot < context.devices.size()
                         ? context.devices.get(slot) : null;
                 if (device == null) {
-                    return new long[]{AbiV2.ENODEV};
+                    return new long[]{HostAbi.ENODEV};
                 }
                 byte[] buffer = new byte[outCap];
                 int len = device.poll(buffer);
@@ -1325,7 +1325,7 @@ public final class ComputerRuntime {
                     return new long[]{mapDeviceError(len)};
                 }
                 if (len > outCap) {
-                    return new long[]{AbiV2.ERANGE};
+                    return new long[]{HostAbi.ERANGE};
                 }
                 if (len > 0) {
                     instance.memory().write(outPtr, Arrays.copyOf(buffer, len));
@@ -1338,9 +1338,9 @@ public final class ComputerRuntime {
                 fsOpen, fdRead, fdWrite, fsSeek, fdClose, fsStat, fsReaddir, fsMkdir, fsUnlink,
                 fsRename, clockMs, sleepMs, cwdGet, cwdSet, sysExec, sysCompileWat,
                 devCount, devInfo, devIoctl, devPoll,
-                abiVersion, clockMonoMs, sysPower, evPull, argvV2, fsOpenV2, fdReadV2, fdWriteV2,
-                fsSeekV2, fdCloseV2, fsStatV2, fsReaddirV2, fsMkdirV2, fsUnlinkV2, fsRenameV2,
-                cwdGetV2, cwdSetV2, sysExecV2, sysCompileWatV2, devInfoV2, devIoctlV2, devPollV2};
+                abiVersion, clockMonoMs, sysPower, evPull, argvEx, fsOpenEx, fdReadEx, fdWriteEx,
+                fsSeekEx, fdCloseEx, fsStatEx, fsReaddirEx, fsMkdirEx, fsUnlinkEx, fsRenameEx,
+                cwdGetEx, cwdSetEx, sysExecEx, sysCompileWatEx, devInfoEx, devIoctlEx, devPollEx};
     }
 
     private record GuestString(String value, int error) {
@@ -1363,21 +1363,23 @@ public final class ComputerRuntime {
             return executeInternal(name, code, args, context, depth + 1, childGuard);
         } finally {
             parentGuard.clearActiveChild(childGuard);
-            context.session.watchdog().resume(parentGuard);
+            // Waiting for a child must not drain the parent's spin budget: otherwise a
+            // parent could burn 4.9 s, spawn a child, and get a fresh 5 s budget back.
+            context.session.watchdog().resumeKeepingBudget(parentGuard);
         }
     }
 
     private static int mapDeviceError(int code) {
-        if (AbiV2.isHostErrno(code)) {
+        if (HostAbi.isHostErrno(code)) {
             // The -100..-199 block is reserved for host errno values; a device returning
             // something in that range is a protocol violation, so do not let it spoof ENOENT etc.
-            return AbiV2.EIO;
+            return HostAbi.EIO;
         }
         return switch (code) {
-            case PeripheralDevice.ERR_NO_DEVICE -> AbiV2.ENODEV;
-            case PeripheralDevice.ERR_UNSUPPORTED -> AbiV2.ENOSYS;
-            case PeripheralDevice.ERR_BUFFER_TOO_SMALL -> AbiV2.ERANGE;
-            case PeripheralDevice.ERR_INVALID_ARG -> AbiV2.EINVAL;
+            case PeripheralDevice.ERR_NO_DEVICE -> HostAbi.ENODEV;
+            case PeripheralDevice.ERR_UNSUPPORTED -> HostAbi.ENOSYS;
+            case PeripheralDevice.ERR_BUFFER_TOO_SMALL -> HostAbi.ERANGE;
+            case PeripheralDevice.ERR_INVALID_ARG -> HostAbi.EINVAL;
             default -> code;
         };
     }
@@ -1391,43 +1393,43 @@ public final class ComputerRuntime {
 
     private static GuestString readPathString(Instance instance, int ptr, int len) {
         if (len <= 0) {
-            return new GuestString(null, AbiV2.EINVAL);
+            return new GuestString(null, HostAbi.EINVAL);
         }
         if (!rangeValid(instance, ptr, len)) {
-            return new GuestString(null, AbiV2.EFAULT);
+            return new GuestString(null, HostAbi.EFAULT);
         }
-        if (len > AbiV2.MAX_PATH_BYTES) {
-            return new GuestString(null, AbiV2.ENAMETOOLONG);
+        if (len > HostAbi.MAX_PATH_BYTES) {
+            return new GuestString(null, HostAbi.ENAMETOOLONG);
         }
         try {
             String text = EditorLimits.decodeStrictUtf8(instance.memory().readBytes(ptr, len));
             if (text.indexOf('\0') >= 0) {
-                return new GuestString(null, AbiV2.EINVAL);
+                return new GuestString(null, HostAbi.EINVAL);
             }
             return new GuestString(text, 0);
         } catch (CharacterCodingException e) {
-            return new GuestString(null, AbiV2.EINVAL);
+            return new GuestString(null, HostAbi.EINVAL);
         }
     }
 
     private static GuestArgList readArgv(Instance instance, int argvPtr, int argc) {
         if (!rangeValid(instance, argvPtr, argc * 4)) {
-            return new GuestArgList(List.of(), AbiV2.EFAULT);
+            return new GuestArgList(List.of(), HostAbi.EFAULT);
         }
         List<String> result = new ArrayList<>(argc);
         int totalBytes = 0;
         for (int i = 0; i < argc; i++) {
             int strPtr = (int) readI32(instance, argvPtr + i * 4);
             if (strPtr <= 0) {
-                return new GuestArgList(List.of(), AbiV2.EFAULT);
+                return new GuestArgList(List.of(), HostAbi.EFAULT);
             }
-            GuestString arg = readGuestCString(instance, strPtr, AbiV2.MAX_ARGV_BYTES);
+            GuestString arg = readGuestCString(instance, strPtr, HostAbi.MAX_ARGV_BYTES);
             if (arg.error() != 0) {
                 return new GuestArgList(List.of(), arg.error());
             }
             totalBytes += arg.value().getBytes(StandardCharsets.UTF_8).length;
-            if (totalBytes > AbiV2.MAX_ARGV_BYTES) {
-                return new GuestArgList(List.of(), AbiV2.E2BIG);
+            if (totalBytes > HostAbi.MAX_ARGV_BYTES) {
+                return new GuestArgList(List.of(), HostAbi.E2BIG);
             }
             result.add(arg.value());
         }
@@ -1437,21 +1439,30 @@ public final class ComputerRuntime {
     private static GuestString readGuestCString(Instance instance, int ptr, int maxBytes) {
         long size = memorySize(instance);
         if (ptr <= 0 || ptr >= size) {
-            return new GuestString(null, AbiV2.EFAULT);
+            return new GuestString(null, HostAbi.EFAULT);
         }
-        int max = (int) Math.min(size - ptr, (long) maxBytes + 1L);
+        long available = size - ptr;
+        int max = (int) Math.min(available, (long) maxBytes + 1L);
         byte[] bytes = instance.memory().readBytes(ptr, max);
         int end = 0;
         while (end < bytes.length && bytes[end] != 0) {
             end++;
         }
-        if (end >= bytes.length || end > maxBytes) {
-            return new GuestString(null, AbiV2.E2BIG);
+        if (end >= bytes.length) {
+            // Ran out of readable memory before finding a terminator: only a full
+            // maxBytes+1 window without NUL is a length violation (E2BIG).
+            if (available <= maxBytes) {
+                return new GuestString(null, HostAbi.EFAULT);
+            }
+            return new GuestString(null, HostAbi.E2BIG);
+        }
+        if (end > maxBytes) {
+            return new GuestString(null, HostAbi.E2BIG);
         }
         try {
             return new GuestString(EditorLimits.decodeStrictUtf8(Arrays.copyOf(bytes, end)), 0);
         } catch (CharacterCodingException e) {
-            return new GuestString(null, AbiV2.EINVAL);
+            return new GuestString(null, HostAbi.EINVAL);
         }
     }
 

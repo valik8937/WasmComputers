@@ -15,8 +15,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** End-to-end tests of the additive ABI v2 host imports running real WAT modules. */
-class AbiV2Test {
+/** End-to-end tests of the additive Host ABI host imports running real WAT modules. */
+class HostAbiTest {
     private static ComputerFilesystem filesystemWith(ComponentType... types) {
         ComputerFilesystem filesystem = new ComputerFilesystem();
         List<MountedDrive> drives = new ArrayList<>();
@@ -94,7 +94,7 @@ class AbiV2Test {
                           (else (call $print (i32.const 16) (i32.const 5))))))
                     """;
             assertEquals("OK\n", runWatWithSession("power.wat", wat, filesystemWith(ComponentType.SSD), session));
-            assertEquals(AbiV2.POWER_REBOOT, command.get());
+            assertEquals(HostAbi.POWER_REBOOT, command.get());
         }
     }
 
@@ -108,7 +108,7 @@ class AbiV2Test {
                       (import "env" "ev_pull" (func $pull (param i32 i32 i32) (result i32)))
                       (import "env" "print" (func $print (param i32 i32)))
                       (memory (export "memory") 1)
-                      (data (i32.const 0) "1234")
+                  (data (i32.const 0) "123456")
                       (func (export "run")
                         (local $n i32)
                         ;; A: 8-byte header + 4-byte codepoint
@@ -134,21 +134,27 @@ class AbiV2Test {
                         ;; queue is empty now: a 1 ms wait times out with 0
                         (local.set $n (call $pull (i32.const 1) (i32.const 256) (i32.const 64)))
                         (if (i32.eq (local.get $n) (i32.const 0))
-                          (then (call $print (i32.const 3) (i32.const 1))))))
+                          (then (call $print (i32.const 3) (i32.const 1))))
+                        ;; too-small cap is rejected before the invalid pointer is checked
+                        (if (i32.eq (call $pull (i32.const 0) (i32.const 2147483647) (i32.const 4)) (i32.const -106))
+                          (then (call $print (i32.const 4) (i32.const 1))))
+                        ;; valid cap + invalid pointer -> EFAULT
+                        (if (i32.eq (call $pull (i32.const 0) (i32.const 2147483647) (i32.const 64)) (i32.const -111))
+                          (then (call $print (i32.const 5) (i32.const 1))))))
                     """;
-            assertEquals("1234", runWatWithSession("events.wat", wat, filesystemWith(ComponentType.SSD), session));
+            assertEquals("123456", runWatWithSession("events.wat", wat, filesystemWith(ComponentType.SSD), session));
         }
     }
 
     @Test
-    void fsStatV2ReturnsBinaryStructAndTypedErrors() {
+    void fsStatReturnsBinaryStructAndTypedErrors() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("file.txt", "hello".getBytes(StandardCharsets.UTF_8));
         filesystem.mkdir("dir", false);
         String wat = """
                 (module
-                  (import "env" "fs_stat_v2" (func $stat (param i32 i32 i32 i32) (result i32)))
-                  (import "env" "fs_mkdir_v2" (func $mkdir (param i32 i32) (result i32)))
+                  (import "env" "fs_stat_ex" (func $stat (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "fs_mkdir_ex" (func $mkdir (param i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "file.txt")
@@ -202,10 +208,10 @@ class AbiV2Test {
 
     @Test
     void pathLengthLimitIsEnforced() {
-        String longPath = "a".repeat(AbiV2.MAX_PATH_BYTES + 1);
+        String longPath = "a".repeat(HostAbi.MAX_PATH_BYTES + 1);
         String wat = """
                 (module
-                  (import "env" "fs_stat_v2" (func $stat (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "fs_stat_ex" (func $stat (param i32 i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "%s")
@@ -220,17 +226,17 @@ class AbiV2Test {
     }
 
     @Test
-    void fdAndRangeIoV2WorkEndToEnd() {
+    void fdAndRangeIoExWorkEndToEnd() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("file.txt", "hello".getBytes(StandardCharsets.UTF_8));
         filesystem.mkdir("dir", false);
         String wat = """
                 (module
-                  (import "env" "fs_open_v2" (func $open (param i32 i32 i32) (result i32)))
-                  (import "env" "fd_read_v2" (func $read (param i32 i32 i32) (result i32)))
-                  (import "env" "fd_write_v2" (func $write (param i32 i32 i32) (result i32)))
-                  (import "env" "fs_seek_v2" (func $seek (param i32 i32 i32) (result i32)))
-                  (import "env" "fd_close_v2" (func $close (param i32) (result i32)))
+                  (import "env" "fs_open_ex" (func $open (param i32 i32 i32) (result i32)))
+                  (import "env" "fd_read_ex" (func $read (param i32 i32 i32) (result i32)))
+                  (import "env" "fd_write_ex" (func $write (param i32 i32 i32) (result i32)))
+                  (import "env" "fs_seek_ex" (func $seek (param i32 i32 i32) (result i32)))
+                  (import "env" "fd_close_ex" (func $close (param i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "file.txt")
@@ -286,19 +292,19 @@ class AbiV2Test {
                     (if (i32.eq (call $read (i32.const 99) (i32.const 256) (i32.const 1)) (i32.const -107))
                       (then (call $print (i32.const 105) (i32.const 1))))))
                 """;
-        assertEquals("1234567890", runWat("fdv2.wat", wat, filesystem));
+        assertEquals("1234567890", runWat("fd-ex.wat", wat, filesystem));
         assertEquals("hXYlo!", new String(filesystem.readFile("/mnt/ssd/file.txt"), StandardCharsets.UTF_8));
     }
 
     @Test
-    void devInfoV2ReturnsBinaryStructAndMapsErrors() {
+    void devInfoExReturnsBinaryStructAndMapsErrors() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         String deviceName = "disk:/mnt/ssd";
         String wat = """
                 (module
-                  (import "env" "dev_info_v2" (func $info (param i32 i32 i32) (result i32)))
-                  (import "env" "dev_ioctl_v2" (func $ioctl (param i32 i32 i32 i32 i32 i32) (result i32)))
-                  (import "env" "dev_poll_v2" (func $poll (param i32 i32 i32) (result i32)))
+                  (import "env" "dev_info_ex" (func $info (param i32 i32 i32) (result i32)))
+                  (import "env" "dev_ioctl_ex" (func $ioctl (param i32 i32 i32 i32 i32 i32) (result i32)))
+                  (import "env" "dev_poll_ex" (func $poll (param i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "12345678")
@@ -339,14 +345,14 @@ class AbiV2Test {
                     (if (i32.eq (call $poll (i32.const 0) (i32.const 2147483647) (i32.const 16)) (i32.const -111))
                       (then (call $print (i32.const 7) (i32.const 1))))))
                 """.formatted(deviceName.length());
-        assertEquals("12345678", runWat("devv2.wat", wat, filesystem));
+        assertEquals("12345678", runWat("dev-ex.wat", wat, filesystem));
     }
 
     @Test
-    void argvV2CopiesArgumentsAndRejectsSmallBufferAndBadIndex() {
+    void argvExCopiesArgumentsAndRejectsSmallBufferAndBadIndex() {
         String wat = """
                 (module
-                  (import "env" "argv_v2" (func $argv (param i32 i32 i32) (result i32)))
+                  (import "env" "argv_ex" (func $argv (param i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "hello")
@@ -368,6 +374,9 @@ class AbiV2Test {
                       (then (call $print (i32.const 16) (i32.const 3))))
                     ;; invalid pointer -> EFAULT
                     (if (i32.eq (call $argv (i32.const 1) (i32.const 2147483647) (i32.const 16)) (i32.const -111))
+                      (then (call $print (i32.const 16) (i32.const 3))))
+                    ;; negative index -> EINVAL
+                    (if (i32.eq (call $argv (i32.const -1) (i32.const 256) (i32.const 16)) (i32.const -106))
                       (then (call $print (i32.const 16) (i32.const 3))))))
                 """;
         StringBuilder out = new StringBuilder();
@@ -375,11 +384,31 @@ class AbiV2Test {
                 wat.getBytes(StandardCharsets.UTF_8), List.of("parent.wat", "hello"), filesystemWith(ComponentType.SSD),
                 out::append);
         assertTrue(result.ok(), result.error());
-        assertEquals("OK\nOK\nOK\nOK\n", out.toString());
+        assertEquals("OK\nOK\nOK\nOK\nOK\n", out.toString());
     }
 
     @Test
-    void sysExecV2ReturnsTypedResultsAndEnforcesLimits() {
+    void sysExecExReturnsEfaultWhenArgStringHitsMemoryEnd() {
+        String wat = """
+                (module
+                  (import "env" "sys_exec_ex" (func $exec (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "print" (func $print (param i32 i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "missing.wat")
+                  (data (i32.const 128) "OK\\n")
+                  ;; argv array at 256: one pointer to 65436 (0x0000ff9c), little-endian
+                  (data (i32.const 256) "\\9c\\ff\\00\\00")
+                  ;; 100 bytes at the very end of the 64 KiB page, without a NUL terminator
+                  (data (i32.const 65436) "%s")
+                  (func (export "run")
+                    (if (i32.eq (call $exec (i32.const 0) (i32.const 11) (i32.const 256) (i32.const 1)) (i32.const -111))
+                      (then (call $print (i32.const 128) (i32.const 3))))))
+                """.formatted("a".repeat(100));
+        assertEquals("OK\n", runWat("argv-eof.wat", wat, filesystemWith(ComponentType.SSD)));
+    }
+
+    @Test
+    void sysExecExReturnsTypedResultsAndEnforcesLimits() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("child.wat", """
                 (module
@@ -390,10 +419,10 @@ class AbiV2Test {
                 """.getBytes(StandardCharsets.UTF_8));
         filesystem.writeFile("bad.wat", "(module (func (export \"run\") unreachable))"
                 .getBytes(StandardCharsets.UTF_8));
-        String hugeArg = "a".repeat(AbiV2.MAX_ARGV_BYTES + 1);
+        String hugeArg = "a".repeat(HostAbi.MAX_ARGV_BYTES + 1);
         String wat = """
                 (module
-                  (import "env" "sys_exec_v2" (func $exec (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "sys_exec_ex" (func $exec (param i32 i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "child.wat")
@@ -430,7 +459,7 @@ class AbiV2Test {
     }
 
     @Test
-    void sysExecV2CtrlCReturnsEintrToParentWithoutKillingOs() throws Exception {
+    void sysExecExCtrlCReturnsEintrToParentWithoutKillingOs() throws Exception {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("spin.wat", """
                 (module
@@ -444,7 +473,7 @@ class AbiV2Test {
                 """.getBytes(StandardCharsets.UTF_8));
         String parent = """
                 (module
-                  (import "env" "sys_exec_v2" (func $exec (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "sys_exec_ex" (func $exec (param i32 i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "spin.wat")
@@ -461,7 +490,7 @@ class AbiV2Test {
         Thread worker = new Thread(() -> result.set(ComputerRuntime.execute("parent.wat",
                 parent.getBytes(StandardCharsets.UTF_8), List.of(), filesystem, out::append,
                 ComputerRuntime.ExecutionLimits.defaults(), new RunGuard(), List.of(), session)),
-                "abi-v2-ctrl-c-test");
+                "host-abi-ctrl-c-test");
         worker.setDaemon(true);
         worker.start();
         long deadline = System.currentTimeMillis() + 5000L;
@@ -479,13 +508,13 @@ class AbiV2Test {
     }
 
     @Test
-    void sysExecV2ChildWatchdogReturnsEtimeoutToParent() {
+    void sysExecExChildWatchdogReturnsEtimeoutToParent() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("spin.wat",
                 "(module (func (export \"run\") (loop $l (br $l))))".getBytes(StandardCharsets.UTF_8));
         String parent = """
                 (module
-                  (import "env" "sys_exec_v2" (func $exec (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "sys_exec_ex" (func $exec (param i32 i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "spin.wat")
@@ -540,7 +569,7 @@ class AbiV2Test {
         Thread worker = new Thread(() -> result.set(ComputerRuntime.execute("interrupt.wat",
                 wat.getBytes(StandardCharsets.UTF_8), List.of(), filesystem, out::append,
                 ComputerRuntime.ExecutionLimits.defaults(), new RunGuard(), List.of(), session)),
-                "abi-v2-interrupt-event-test");
+                "host-abi-interrupt-event-test");
         worker.setDaemon(true);
         worker.start();
         long deadline = System.currentTimeMillis() + 5000L;
@@ -619,7 +648,7 @@ class AbiV2Test {
     }
 
     @Test
-    void readdirRenameUnlinkAndCwdV2() {
+    void readdirRenameUnlinkAndCwdEx() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.mkdir("dir", false);
         filesystem.mkdir("dir/sub", false);
@@ -628,11 +657,11 @@ class AbiV2Test {
         filesystem.writeFile("file.txt", "hello".getBytes(StandardCharsets.UTF_8));
         String wat = """
                 (module
-                  (import "env" "fs_readdir_v2" (func $readdir (param i32 i32 i32 i32) (result i32)))
-                  (import "env" "fs_rename_v2" (func $rename (param i32 i32 i32 i32) (result i32)))
-                  (import "env" "fs_unlink_v2" (func $unlink (param i32 i32) (result i32)))
-                  (import "env" "cwd_get_v2" (func $cwd_get (param i32 i32) (result i32)))
-                  (import "env" "cwd_set_v2" (func $cwd_set (param i32 i32) (result i32)))
+                  (import "env" "fs_readdir_ex" (func $readdir (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "fs_rename_ex" (func $rename (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "fs_unlink_ex" (func $unlink (param i32 i32) (result i32)))
+                  (import "env" "cwd_get_ex" (func $cwd_get (param i32 i32) (result i32)))
+                  (import "env" "cwd_set_ex" (func $cwd_set (param i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "dir")
@@ -684,12 +713,12 @@ class AbiV2Test {
     }
 
     @Test
-    void fsOpenV2RejectsInvalidFlags() {
+    void fsOpenExRejectsInvalidFlags() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("file.txt", "hello".getBytes(StandardCharsets.UTF_8));
         String wat = """
                 (module
-                  (import "env" "fs_open_v2" (func $open (param i32 i32 i32) (result i32)))
+                  (import "env" "fs_open_ex" (func $open (param i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "file.txt")
@@ -715,15 +744,15 @@ class AbiV2Test {
     }
 
     @Test
-    void fsSeekV2RejectsNegativePositionAndAllowsSeekingPastEof() {
+    void fsSeekExRejectsNegativePositionAndAllowsSeekingPastEof() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("file.txt", "abc".getBytes(StandardCharsets.UTF_8));
         String wat = """
                 (module
-                  (import "env" "fs_open_v2" (func $open (param i32 i32 i32) (result i32)))
-                  (import "env" "fd_write_v2" (func $write (param i32 i32 i32) (result i32)))
-                  (import "env" "fs_seek_v2" (func $seek (param i32 i32 i32) (result i32)))
-                  (import "env" "fd_close_v2" (func $close (param i32) (result i32)))
+                  (import "env" "fs_open_ex" (func $open (param i32 i32 i32) (result i32)))
+                  (import "env" "fd_write_ex" (func $write (param i32 i32 i32) (result i32)))
+                  (import "env" "fs_seek_ex" (func $seek (param i32 i32 i32) (result i32)))
+                  (import "env" "fd_close_ex" (func $close (param i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "file.txt")
@@ -742,7 +771,7 @@ class AbiV2Test {
                           (then (call $print (i32.const 33) (i32.const 1))))))
                     (drop (call $close (local.get $fd)))))
                 """;
-        assertEquals("12", runWat("seekv2.wat", wat, filesystem));
+        assertEquals("12", runWat("seek-ex.wat", wat, filesystem));
         byte[] data = filesystem.readFile("/mnt/ssd/file.txt");
         assertNotNull(data);
         assertEquals(11, data.length);
@@ -754,11 +783,11 @@ class AbiV2Test {
     }
 
     @Test
-    void sysExecV2PassesArgvPointerArray() {
+    void sysExecExPassesArgvPointerArray() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("echoarg.wat", """
                 (module
-                  (import "env" "argv_v2" (func $argv (param i32 i32 i32) (result i32)))
+                  (import "env" "argv_ex" (func $argv (param i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (func (export "run")
@@ -768,7 +797,7 @@ class AbiV2Test {
                 """.getBytes(StandardCharsets.UTF_8));
         String parent = """
                 (module
-                  (import "env" "sys_exec_v2" (func $exec (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "sys_exec_ex" (func $exec (param i32 i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "echoarg.wat")
@@ -783,11 +812,11 @@ class AbiV2Test {
     }
 
     @Test
-    void sysExecV2ClosesDescriptorsOwnedByFailedChild() {
+    void sysExecExClosesDescriptorsOwnedByFailedChild() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("child.wat", """
                 (module
-                  (import "env" "fs_open_v2" (func $open (param i32 i32 i32) (result i32)))
+                  (import "env" "fs_open_ex" (func $open (param i32 i32 i32) (result i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "leak.bin")
                   (func (export "run")
@@ -796,8 +825,8 @@ class AbiV2Test {
                 """.getBytes(StandardCharsets.UTF_8));
         String parent = """
                 (module
-                  (import "env" "sys_exec_v2" (func $exec (param i32 i32 i32 i32) (result i32)))
-                  (import "env" "fs_open_v2" (func $open (param i32 i32 i32) (result i32)))
+                  (import "env" "sys_exec_ex" (func $exec (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "fs_open_ex" (func $open (param i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "child.wat")
@@ -821,13 +850,13 @@ class AbiV2Test {
     }
 
     @Test
-    void devInfoV2TruncatesNameAtUtf8BoundaryAndPrioritizesBufferErrors() {
+    void devInfoExTruncatesNameAtUtf8BoundaryAndPrioritizesBufferErrors() {
         ComputerFilesystem filesystem = filesystemWith();
         NamedDevice device = new NamedDevice("a" + "ж".repeat(40));
         String wat = """
                 (module
-                  (import "env" "dev_info_v2" (func $info (param i32 i32 i32) (result i32)))
-                  (import "env" "dev_poll_v2" (func $poll (param i32 i32 i32) (result i32)))
+                  (import "env" "dev_info_ex" (func $info (param i32 i32 i32) (result i32)))
+                  (import "env" "dev_poll_ex" (func $poll (param i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "123")
@@ -857,12 +886,12 @@ class AbiV2Test {
     }
 
     @Test
-    void sysCompileWatV2NulTerminatesErrorTextAndAllowsZeroErrorCapacity() {
+    void sysCompileWatExNulTerminatesErrorTextAndAllowsZeroErrorCapacity() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("bad.wat", "(module".getBytes(StandardCharsets.UTF_8));
         String wat = """
                 (module
-                  (import "env" "sys_compile_wat_v2" (func $compile (param i32 i32 i32 i32 i32 i32) (result i32)))
+                  (import "env" "sys_compile_wat_ex" (func $compile (param i32 i32 i32 i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "bad.wat")
@@ -890,13 +919,13 @@ class AbiV2Test {
     }
 
     @Test
-    void sysCompileWatV2CompilesAndReportsErrors() {
+    void sysCompileWatExCompilesAndReportsErrors() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.writeFile("src.wat", "(module (func (export \"run\")))".getBytes(StandardCharsets.UTF_8));
         filesystem.writeFile("bad.wat", "(module".getBytes(StandardCharsets.UTF_8));
         String wat = """
                 (module
-                  (import "env" "sys_compile_wat_v2" (func $compile (param i32 i32 i32 i32 i32 i32) (result i32)))
+                  (import "env" "sys_compile_wat_ex" (func $compile (param i32 i32 i32 i32 i32 i32) (result i32)))
                   (import "env" "print" (func $print (param i32 i32)))
                   (memory (export "memory") 1)
                   (data (i32.const 0) "src.wat")

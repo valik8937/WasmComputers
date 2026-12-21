@@ -118,46 +118,46 @@ public final class FdTable {
     }
 
     /**
-     * Strict v2 open semantics: rejects unknown flag bits and CREATE/TRUNC without WRITE.
+     * Strict extended open semantics: rejects unknown flag bits and CREATE/TRUNC without WRITE.
      * The owner token lets the runtime close a process's descriptors when it exits.
      */
-    public synchronized OpenResult openResultV2(String path, int flags, Object owner) {
+    public synchronized OpenResult openResultEx(String path, int flags, Object owner) {
         return openInternal(path, flags, owner, true);
     }
 
     private OpenResult openInternal(String path, int flags, Object owner, boolean strict) {
         if (closed) {
-            return new OpenResult(-1, FsError.of(AbiV2.EBADF, "Bad file descriptor"));
+            return new OpenResult(-1, FsError.of(HostAbi.EBADF, "Bad file descriptor"));
         }
         if (path == null || path.isEmpty()) {
-            return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Invalid path"));
+            return new OpenResult(-1, FsError.of(HostAbi.EINVAL, "Invalid path"));
         }
         if (strict && (flags & ~VALID_FLAGS) != 0) {
-            return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Invalid open flags"));
+            return new OpenResult(-1, FsError.of(HostAbi.EINVAL, "Invalid open flags"));
         }
         boolean readable = (flags & OPEN_READ) != 0;
         boolean writable = (flags & OPEN_WRITE) != 0;
         if (!readable && !writable) {
-            return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Invalid open flags"));
+            return new OpenResult(-1, FsError.of(HostAbi.EINVAL, "Invalid open flags"));
         }
         if (strict && ((flags & (OPEN_CREATE | OPEN_TRUNC)) != 0) && !writable) {
             return new OpenResult(-1,
-                    FsError.of(AbiV2.EINVAL, "Create/truncate requires write access"));
+                    FsError.of(HostAbi.EINVAL, "Create/truncate requires write access"));
         }
         String absolute = filesystem.resolve(path);
         if (filesystem.isDirectory(absolute)) {
-            return new OpenResult(-1, FsError.of(AbiV2.EISDIR, "Is a directory"));
+            return new OpenResult(-1, FsError.of(HostAbi.EISDIR, "Is a directory"));
         }
         boolean exists = filesystem.isFile(absolute);
         if (!exists) {
             if ((flags & OPEN_CREATE) == 0) {
-                return new OpenResult(-1, FsError.of(AbiV2.ENOENT, "No such file or directory"));
+                return new OpenResult(-1, FsError.of(HostAbi.ENOENT, "No such file or directory"));
             }
             if (!writable) {
-                return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Create requires write access"));
+                return new OpenResult(-1, FsError.of(HostAbi.EINVAL, "Create requires write access"));
             }
             if (!filesystem.isWritable(absolute)) {
-                return new OpenResult(-1, FsError.of(AbiV2.EROFS, "Read-only file system"));
+                return new OpenResult(-1, FsError.of(HostAbi.EROFS, "Read-only file system"));
             }
             FsError createError = filesystem.writeFileResult(absolute, new byte[0]);
             if (createError != null) {
@@ -165,7 +165,7 @@ public final class FdTable {
             }
         }
         if (writable && !filesystem.isWritable(absolute)) {
-            return new OpenResult(-1, FsError.of(AbiV2.EROFS, "Read-only file system"));
+            return new OpenResult(-1, FsError.of(HostAbi.EROFS, "Read-only file system"));
         }
         if ((flags & OPEN_TRUNC) != 0 && writable) {
             FsError truncError = filesystem.writeFileResult(absolute, new byte[0]);
@@ -175,7 +175,7 @@ public final class FdTable {
         }
         int fd = allocate();
         if (fd < 0) {
-            return new OpenResult(-1, FsError.of(AbiV2.ENOSPC, "Too many open files"));
+            return new OpenResult(-1, FsError.of(HostAbi.ENOSPC, "Too many open files"));
         }
         boolean append = (flags & OPEN_APPEND) != 0;
         long position = append || (flags & OPEN_TRUNC) != 0 ? filesystem.size(absolute) : 0L;
@@ -206,13 +206,13 @@ public final class FdTable {
     public synchronized ReadResult readResult(int fd, int length) {
         Entry entry = entries.get(fd);
         if (entry == null) {
-            return new ReadResult(new byte[0], FsError.of(AbiV2.EBADF, "Bad file descriptor"));
+            return new ReadResult(new byte[0], FsError.of(HostAbi.EBADF, "Bad file descriptor"));
         }
         if (!entry.readable) {
-            return new ReadResult(new byte[0], FsError.of(AbiV2.EBADF, "File not open for reading"));
+            return new ReadResult(new byte[0], FsError.of(HostAbi.EBADF, "File not open for reading"));
         }
         if (length < 0) {
-            return new ReadResult(new byte[0], FsError.of(AbiV2.EINVAL, "Invalid length"));
+            return new ReadResult(new byte[0], FsError.of(HostAbi.EINVAL, "Invalid length"));
         }
         if (length == 0) {
             return new ReadResult(new byte[0], null);
@@ -233,13 +233,13 @@ public final class FdTable {
     public synchronized ReadIntoResult readInto(int fd, byte[] dst, int dstOffset, int length) {
         Entry entry = entries.get(fd);
         if (entry == null) {
-            return new ReadIntoResult(0, FsError.of(AbiV2.EBADF, "Bad file descriptor"));
+            return new ReadIntoResult(0, FsError.of(HostAbi.EBADF, "Bad file descriptor"));
         }
         if (!entry.readable) {
-            return new ReadIntoResult(0, FsError.of(AbiV2.EBADF, "File not open for reading"));
+            return new ReadIntoResult(0, FsError.of(HostAbi.EBADF, "File not open for reading"));
         }
         if (length < 0 || dst == null || dstOffset < 0 || dstOffset + length > dst.length) {
-            return new ReadIntoResult(0, FsError.of(AbiV2.EINVAL, "Invalid read range"));
+            return new ReadIntoResult(0, FsError.of(HostAbi.EINVAL, "Invalid read range"));
         }
         if (length == 0) {
             return new ReadIntoResult(0, null);
@@ -268,10 +268,10 @@ public final class FdTable {
     public synchronized WriteResult writeResult(int fd, byte[] data) {
         Entry entry = entries.get(fd);
         if (entry == null) {
-            return new WriteResult(0, FsError.of(AbiV2.EBADF, "Bad file descriptor"));
+            return new WriteResult(0, FsError.of(HostAbi.EBADF, "Bad file descriptor"));
         }
         if (!entry.writable) {
-            return new WriteResult(0, FsError.of(AbiV2.EBADF, "File not open for writing"));
+            return new WriteResult(0, FsError.of(HostAbi.EBADF, "File not open for writing"));
         }
         byte[] payload = data == null ? new byte[0] : data;
         if (payload.length == 0) {
@@ -280,11 +280,11 @@ public final class FdTable {
         long position = entry.append ? Math.max(0, filesystem.size(entry.absolutePath)) : entry.position;
         long end = position + payload.length;
         if (end > VirtualFileSystem.MAX_FILE_SIZE) {
-            return new WriteResult(0, FsError.of(AbiV2.EFBIG,
+            return new WriteResult(0, FsError.of(HostAbi.EFBIG,
                     "File too large (max " + VirtualFileSystem.MAX_FILE_SIZE + " bytes)"));
         }
         FsError error = filesystem.writeRange(entry.absolutePath, position, payload);
-        if (error != null && error.code() == AbiV2.ENOENT) {
+        if (error != null && error.code() == HostAbi.ENOENT) {
             // Preserve legacy behaviour for descriptors whose backing file disappeared:
             // recreate a sparse file with the new range.
             byte[] created = new byte[(int) end];
@@ -312,7 +312,7 @@ public final class FdTable {
     public synchronized SeekResult seekResult(int fd, long offset, int whence) {
         Entry entry = entries.get(fd);
         if (entry == null) {
-            return new SeekResult(-1L, FsError.of(AbiV2.EBADF, "Bad file descriptor"));
+            return new SeekResult(-1L, FsError.of(HostAbi.EBADF, "Bad file descriptor"));
         }
         long base = switch (whence) {
             case SEEK_SET -> 0L;
@@ -321,15 +321,15 @@ public final class FdTable {
             default -> Long.MIN_VALUE;
         };
         if (base == Long.MIN_VALUE) {
-            return new SeekResult(-1L, FsError.of(AbiV2.EINVAL, "Invalid seek whence"));
+            return new SeekResult(-1L, FsError.of(HostAbi.EINVAL, "Invalid seek whence"));
         }
         if ((offset > 0 && base > Long.MAX_VALUE - offset)
                 || (offset < 0 && base < Long.MIN_VALUE - offset)) {
-            return new SeekResult(-1L, FsError.of(AbiV2.EFBIG, "Seek offset out of range"));
+            return new SeekResult(-1L, FsError.of(HostAbi.EFBIG, "Seek offset out of range"));
         }
         long next = base + offset;
         if (next < 0) {
-            return new SeekResult(-1L, FsError.of(AbiV2.EINVAL, "Negative seek position"));
+            return new SeekResult(-1L, FsError.of(HostAbi.EINVAL, "Negative seek position"));
         }
         entry.position = next;
         return new SeekResult(next, null);
@@ -343,7 +343,7 @@ public final class FdTable {
     /** Typed variant of {@link #close(int)}: {@code null} on success or {@code EBADF}. */
     public synchronized FsError closeResult(int fd) {
         if (entries.remove(fd) == null) {
-            return FsError.of(AbiV2.EBADF, "Bad file descriptor");
+            return FsError.of(HostAbi.EBADF, "Bad file descriptor");
         }
         return null;
     }
