@@ -283,6 +283,39 @@ public final class VirtualFileSystem {
         return new RangeRead(Arrays.copyOfRange(node.data, start, start + count), null);
     }
 
+    /** Result of a range read into a caller-supplied buffer. */
+    public record RangeReadInto(int length, FsError error) {
+        public boolean ok() {
+            return error == null;
+        }
+    }
+
+    /**
+     * Reads at most {@code length} bytes into {@code dst[dstOffset..]} without allocating a
+     * temporary file-sized array.
+     */
+    public synchronized RangeReadInto readRangeInto(String path, long offset, byte[] dst,
+                                                     int dstOffset, int length) {
+        if (offset < 0 || length < 0 || dst == null || dstOffset < 0
+                || dstOffset + length > dst.length) {
+            return new RangeReadInto(0, FsError.of(AbiV2.EINVAL, "Invalid range"));
+        }
+        Node node = find(normalize(path));
+        if (node == null) {
+            return new RangeReadInto(0, FsError.of(AbiV2.ENOENT, "No such file or directory"));
+        }
+        if (node.directory) {
+            return new RangeReadInto(0, FsError.of(AbiV2.EISDIR, "Is a directory"));
+        }
+        if (offset >= node.data.length || length == 0) {
+            return new RangeReadInto(0, null);
+        }
+        int start = (int) offset;
+        int count = Math.min(length, node.data.length - start);
+        System.arraycopy(node.data, start, dst, dstOffset, count);
+        return new RangeReadInto(count, null);
+    }
+
     /**
      * Writes {@code data} at {@code offset} without reading the whole file. A write fully inside
      * the existing size is copied in place; extending the file allocates the new size once and

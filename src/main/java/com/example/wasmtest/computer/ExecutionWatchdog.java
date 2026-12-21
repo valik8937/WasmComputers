@@ -28,6 +28,7 @@ public final class ExecutionWatchdog implements AutoCloseable {
         final Thread thread;
         long activeSinceNanos;
         long accumulatedNanos;
+        long pausedSinceNanos;
         boolean paused;
 
         State(Thread thread, long nowNanos) {
@@ -67,8 +68,10 @@ public final class ExecutionWatchdog implements AutoCloseable {
 
     /**
      * Pauses the process CPU timer while it is blocked in a cooperative host call
-     * ({@code ev_pull(timeout != 0)}, {@code sleep_ms(ms > 0)}, child {@code sys_exec}) and
-     * resets its accumulated active time to zero.
+     * ({@code ev_pull(timeout != 0)}, {@code sleep_ms(ms > 0)}, child {@code sys_exec}).
+     * The accumulated active time is kept while paused; on {@link #resume} the blocked
+     * duration is subtracted from it (leaky bucket), so a short {@code sleep_ms(1)} cannot
+     * reset a near-exhausted spin budget.
      */
     public void pause(RunGuard guard) {
         synchronized (lock) {
@@ -76,19 +79,27 @@ public final class ExecutionWatchdog implements AutoCloseable {
             if (state == null || state.paused) {
                 return;
             }
-            state.accumulatedNanos = 0L;
+            long now = System.nanoTime();
+            state.accumulatedNanos += Math.max(0L, now - state.activeSinceNanos);
             state.paused = true;
+            state.pausedSinceNanos = now;
         }
     }
 
-    /** Resumes the process CPU timer after a blocking host call returns. */
+    /**
+     * Resumes the process CPU timer after a blocking host call returns. The time spent blocked
+     * drains the accumulated budget one-for-one (clamped at zero).
+     */
     public void resume(RunGuard guard) {
         synchronized (lock) {
             State state = states.get(guard);
             if (state == null || !state.paused) {
                 return;
             }
-            state.activeSinceNanos = System.nanoTime();
+            long now = System.nanoTime();
+            long blockedNanos = Math.max(0L, now - state.pausedSinceNanos);
+            state.accumulatedNanos = Math.max(0L, state.accumulatedNanos - blockedNanos);
+            state.activeSinceNanos = now;
             state.paused = false;
         }
     }
@@ -124,6 +135,7 @@ public final class ExecutionWatchdog implements AutoCloseable {
                 if (elapsed >= limitNanos) {
                     state.accumulatedNanos = elapsed;
                     state.paused = true;
+                    state.pausedSinceNanos = now;
                     expired.add(entry);
                 }
             }

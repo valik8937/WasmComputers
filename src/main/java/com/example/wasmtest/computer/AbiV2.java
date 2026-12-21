@@ -8,7 +8,13 @@ package com.example.wasmtest.computer;
 public final class AbiV2 {
     public static final int ABI_VERSION = 2;
 
-    // ---- Stable negative errno codes (kept disjoint from v1/device specific codes) ----
+    // ---- Stable negative errno codes ----
+    // Every constant below is already negative. v2 host functions return the constant
+    // itself (e.g. ENOENT == -100), never -ENOENT. The whole -100..-199 block is reserved
+    // for host errno values; device-specific negative codes must stay outside it.
+    public static final int ERRNO_BLOCK_MIN = -199;
+    public static final int ERRNO_BLOCK_MAX = -100;
+
     public static final int ENOENT = -100;
     public static final int EEXIST = -101;
     public static final int ENOSPC = -102;
@@ -29,6 +35,11 @@ public final class AbiV2 {
     public static final int ERANGE = -117;
     public static final int ETIMEDOUT = -118;
     public static final int EBUSY = -119;
+
+    /** Whether {@code code} belongs to the host-reserved errno block (-100..-199). */
+    public static boolean isHostErrno(int code) {
+        return code >= ERRNO_BLOCK_MIN && code <= ERRNO_BLOCK_MAX;
+    }
 
     // ---- Limits ----
     /** Maximum path length in UTF-8 bytes accepted by v2 path imports. */
@@ -61,6 +72,8 @@ public final class AbiV2 {
     public static final int EV_INTERRUPT = 6;
 
     public static final int EVENT_HEADER_SIZE = 8;
+    /** Largest encoded event: header + a full 4096-byte paste payload (already 4-byte aligned). */
+    public static final int MAX_EVENT_BYTES = EVENT_HEADER_SIZE + MAX_EVENT_PASTE_BYTES;
 
     // ---- Power commands for sys_power ----
     public static final int POWER_SHUTDOWN = 0;

@@ -2,6 +2,8 @@ package com.example.wasmtest.computer;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -54,10 +56,10 @@ class ExecutionSessionTest {
             assertEquals(RunGuard.CancelReason.INTERRUPTED, child.cancelReason());
             assertTrue(root.isActive());
 
-            assertFalse(session.interrupt(), "with no active child an event is queued for root");
-            assertEquals(1, session.events().size());
-            EventQueue.Event event = session.events().peek();
-            assertEquals(AbiV2.EV_INTERRUPT, event.type());
+            assertFalse(session.interrupt(), "with no active child an interrupt flag is set for root");
+            assertTrue(session.hasPendingInterrupt());
+            assertTrue(session.consumeInterrupt());
+            assertFalse(session.hasPendingInterrupt());
 
             session.unregisterProcess(grandchild);
             session.unregisterProcess(child);
@@ -70,6 +72,48 @@ class ExecutionSessionTest {
         try (ExecutionSession session = new ExecutionSession(5000, null)) {
             assertFalse(session.interrupt());
             assertEquals(0, session.events().size());
+            assertFalse(session.hasPendingInterrupt());
+        }
+    }
+
+    @Test
+    void pendingInterruptSurvivesQueueOverflowAndPreemptsQueuedEvents() {
+        try (ExecutionSession session = new ExecutionSession(5000, null)) {
+            RunGuard root = new RunGuard();
+            session.registerProcess(root, new Thread(() -> {
+            }, "session-dummy"));
+            for (int i = 0; i < 2000; i++) {
+                session.events().pushChar('x');
+            }
+            assertEquals(1024, session.events().size(), "queue must stay bounded");
+
+            assertFalse(session.interrupt());
+            assertTrue(session.hasPendingInterrupt(),
+                    "the interrupt flag must live outside the evictable FIFO");
+
+            EventQueue.Pull pull = session.events().pull(0, 64, root, session::consumeInterrupt);
+            assertEquals(EventQueue.PULL_EVENT, pull.status());
+            ByteBuffer event = ByteBuffer.wrap(pull.data()).order(ByteOrder.LITTLE_ENDIAN);
+            assertEquals(AbiV2.EV_INTERRUPT, event.getInt());
+            assertEquals(0, event.getInt());
+            assertEquals(8, pull.data().length);
+            assertEquals(1024, session.events().size(), "queued input must remain intact");
+            assertFalse(session.hasPendingInterrupt());
+
+            session.unregisterProcess(root);
+        }
+    }
+
+    @Test
+    void forceStopCancelsTheRootProcess() {
+        try (ExecutionSession session = new ExecutionSession(5000, null)) {
+            RunGuard root = new RunGuard();
+            session.registerProcess(root, new Thread(() -> {
+            }, "session-dummy"));
+            assertTrue(session.forceStop());
+            assertEquals(RunGuard.CancelReason.CANCELLED, root.cancelReason());
+            assertFalse(root.isActive());
+            session.unregisterProcess(root);
         }
     }
 }

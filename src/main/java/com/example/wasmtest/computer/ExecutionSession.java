@@ -2,6 +2,7 @@ package com.example.wasmtest.computer;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
 
 /**
@@ -15,6 +16,7 @@ public final class ExecutionSession implements AutoCloseable {
     private final IntConsumer powerCallback;
     private final Map<RunGuard, Thread> threads = new ConcurrentHashMap<>();
     private final Object processLock = new Object();
+    private final AtomicBoolean interruptPending = new AtomicBoolean(false);
     private RunGuard rootGuard;
 
     public ExecutionSession() {
@@ -56,6 +58,7 @@ public final class ExecutionSession implements AutoCloseable {
         synchronized (processLock) {
             if (guard.parent() == null) {
                 rootGuard = guard;
+                interruptPending.set(false);
             }
         }
     }
@@ -65,6 +68,7 @@ public final class ExecutionSession implements AutoCloseable {
         synchronized (processLock) {
             if (rootGuard == guard) {
                 rootGuard = null;
+                interruptPending.set(false);
             }
         }
     }
@@ -102,14 +106,49 @@ public final class ExecutionSession implements AutoCloseable {
                 }
                 return true;
             }
-            events.pushInterrupt();
+            interruptPending.set(true);
+            events.wake();
             return false;
         }
         return false;
     }
 
+    /**
+     * Consumes a pending top-level interrupt. Used by {@code ev_pull} so the interrupt is
+     * delivered as {@code EV_INTERRUPT} ahead of queued input and cannot be evicted by FIFO
+     * overflow.
+     */
+    public boolean consumeInterrupt() {
+        return interruptPending.getAndSet(false);
+    }
+
+    public boolean hasPendingInterrupt() {
+        return interruptPending.get();
+    }
+
+    /**
+     * Emergency escape hatch for the whole computer (for example a future UI button or a
+     * double Ctrl+C): cancels the root process tree instead of only queueing an event.
+     */
+    public boolean forceStop() {
+        RunGuard root;
+        synchronized (processLock) {
+            root = rootGuard;
+        }
+        if (root == null || !root.isActive()) {
+            return false;
+        }
+        root.cancel();
+        Thread thread = threads.get(root);
+        if (thread != null) {
+            thread.interrupt();
+        }
+        return true;
+    }
+
     @Override
     public void close() {
+        interruptPending.set(false);
         watchdog.close();
     }
 }

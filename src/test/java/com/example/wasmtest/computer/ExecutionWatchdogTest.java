@@ -39,7 +39,7 @@ class ExecutionWatchdogTest {
     }
 
     @Test
-    void pauseResetsTheSpinBudget() throws Exception {
+    void shortPauseDoesNotResetTheSpinBudget() throws Exception {
         try (ExecutionWatchdog watchdog = new ExecutionWatchdog(200)) {
             RunGuard guard = new RunGuard();
             CountDownLatch done = new CountDownLatch(1);
@@ -47,26 +47,56 @@ class ExecutionWatchdogTest {
             Thread worker = new Thread(() -> {
                 watchdog.register(guard, Thread.currentThread());
                 try {
-                    // Charge 100 ms, then yield through pause (resets the budget).
+                    // Charge ~100 ms, pause for only 1 ms, then keep burning CPU.
                     Thread.sleep(100L);
                     watchdog.pause(guard);
-                    // Time spent blocked/paused must not count.
-                    Thread.sleep(350L);
+                    Thread.sleep(1L);
                     watchdog.resume(guard);
-                    // Another 150 ms after the reset is still below the 200 ms limit.
-                    Thread.sleep(150L);
+                    Thread.sleep(300L);
                 } catch (InterruptedException e) {
                     interrupted.set(true);
                 } finally {
                     watchdog.unregister(guard);
                     done.countDown();
                 }
-            }, "watchdog-reset-test");
+            }, "watchdog-short-pause-test");
             worker.setDaemon(true);
             worker.start();
             assertTrue(done.await(3, TimeUnit.SECONDS), "watchdog test thread did not finish");
-            assertFalse(interrupted.get(), "watchdog charged paused time or kept the old budget");
-            assertTrue(guard.isActive(), "spin budget must be reset by pause()");
+            assertTrue(interrupted.get(), "a 1 ms pause must not wipe the 200 ms spin budget");
+            assertEquals(RunGuard.CancelReason.TIMED_OUT, guard.cancelReason());
+            assertFalse(guard.isActive());
+        }
+    }
+
+    @Test
+    void longPauseDrainsAccumulatedBudget() throws Exception {
+        try (ExecutionWatchdog watchdog = new ExecutionWatchdog(200)) {
+            RunGuard guard = new RunGuard();
+            CountDownLatch done = new CountDownLatch(1);
+            AtomicBoolean interrupted = new AtomicBoolean(false);
+            Thread worker = new Thread(() -> {
+                watchdog.register(guard, Thread.currentThread());
+                try {
+                    // Charge ~100 ms, then block for much longer than the limit.
+                    Thread.sleep(100L);
+                    watchdog.pause(guard);
+                    Thread.sleep(350L);
+                    watchdog.resume(guard);
+                    // The blocked time drained the bucket, so 100 ms more is still safe.
+                    Thread.sleep(100L);
+                } catch (InterruptedException e) {
+                    interrupted.set(true);
+                } finally {
+                    watchdog.unregister(guard);
+                    done.countDown();
+                }
+            }, "watchdog-long-pause-test");
+            worker.setDaemon(true);
+            worker.start();
+            assertTrue(done.await(3, TimeUnit.SECONDS), "watchdog test thread did not finish");
+            assertFalse(interrupted.get(), "time spent blocked must drain the spin budget");
+            assertTrue(guard.isActive());
         }
     }
 

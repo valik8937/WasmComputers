@@ -510,6 +510,57 @@ public final class ComputerFilesystem {
         return new RangeRead(result.data(), result.error());
     }
 
+    /** Result of a range read into a caller-supplied buffer. */
+    public record RangeReadInto(int length, FsError error) {
+        public boolean ok() {
+            return error == null;
+        }
+    }
+
+    /**
+     * Reads at most {@code length} bytes at {@code offset} into {@code dst[dstOffset..]}
+     * without allocating a temporary file-sized array.
+     */
+    public synchronized RangeReadInto readRangeInto(String input, long offset, byte[] dst,
+                                                     int dstOffset, int length) {
+        if (offset < 0 || length < 0 || dst == null || dstOffset < 0
+                || dstOffset + length > dst.length) {
+            return new RangeReadInto(0, FsError.of(AbiV2.EINVAL, "Invalid range"));
+        }
+        if (length == 0) {
+            return new RangeReadInto(0, null);
+        }
+        String absolute = resolveLocked(input);
+        if (isSystemFile(absolute)) {
+            byte[] content = systemFileContentLocked(absolute);
+            if (content == null) {
+                return new RangeReadInto(0, FsError.of(AbiV2.EIO, "Cannot read system file"));
+            }
+            if (offset >= content.length) {
+                return new RangeReadInto(0, null);
+            }
+            int start = (int) offset;
+            int count = Math.min(length, content.length - start);
+            System.arraycopy(content, start, dst, dstOffset, count);
+            return new RangeReadInto(count, null);
+        }
+        if (isSystemDir(absolute)) {
+            return new RangeReadInto(0, FsError.of(AbiV2.EISDIR, "Is a directory"));
+        }
+        if (isTmpPath(absolute)) {
+            VirtualFileSystem.RangeReadInto result =
+                    tmpfs.readRangeInto(tmpRelative(absolute), offset, dst, dstOffset, length);
+            return new RangeReadInto(result.length(), result.error());
+        }
+        MountedDrive drive = driveFor(absolute);
+        if (drive == null) {
+            return new RangeReadInto(0, FsError.of(AbiV2.ENOENT, "No such file or directory"));
+        }
+        VirtualFileSystem.RangeReadInto result = drive.filesystem()
+                .readRangeInto(driveRelative(absolute, drive), offset, dst, dstOffset, length);
+        return new RangeReadInto(result.length(), result.error());
+    }
+
     /**
      * Writes {@code data} at {@code offset} through the mounted filesystem without reading the
      * whole file. The target file must already exist.

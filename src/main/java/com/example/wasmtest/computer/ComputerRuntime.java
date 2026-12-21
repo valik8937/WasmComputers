@@ -93,6 +93,8 @@ public final class ComputerRuntime {
     private static final int MAX_PRINT_LENGTH = 8192;
     private static final long PAGE_SIZE = 65536L;
     private static final int MAX_WASM_PAGES = 65536;
+    /** Bounded scratch size used when streaming fd reads/writes to guest memory. */
+    private static final int IO_CHUNK_BYTES = 64 * 1024;
     /** Maximum nesting depth for {@code sys_exec} (top-level program is depth 0). */
     public static final int MAX_EXEC_DEPTH = 4;
 
@@ -332,6 +334,7 @@ public final class ComputerRuntime {
                 return RunResult.failure(shortMessage(t));
             }
         } finally {
+            context.fds.closeOwnedBy(guard);
             context.session.watchdog().unregister(guard);
             context.session.unregisterProcess(guard);
         }
@@ -462,8 +465,8 @@ public final class ComputerRuntime {
             guard.requireActive();
             return guard.call(() -> {
                 String path = readString(instance, (int) args[0], (int) args[1]);
-                int fd = context.fds.open(path, (int) args[2]);
-                return new long[]{fd};
+                FdTable.OpenResult result = context.fds.openResultLegacy(path, (int) args[2], guard);
+                return new long[]{result.ok() ? result.fd() : -1};
             });
         });
 
@@ -832,9 +835,11 @@ public final class ComputerRuntime {
                 context.session.watchdog().pause(guard);
             }
             try {
-                EventQueue.Pull pull = context.session.events().pull(timeoutMs, outCap, guard);
+                EventQueue.Pull pull = context.session.events().pull(
+                        timeoutMs, outCap, guard, context.session::consumeInterrupt);
                 if (pull.status() == EventQueue.PULL_EVENT) {
-                    return new long[]{writeBytes(instance, outPtr, outCap, pull.data())};
+                    instance.memory().write(outPtr, pull.data());
+                    return new long[]{pull.data().length};
                 }
                 if (pull.status() == EventQueue.PULL_TIMEOUT) {
                     return new long[]{0};
@@ -880,7 +885,7 @@ public final class ComputerRuntime {
                 if (path.error() != 0) {
                     return new long[]{path.error()};
                 }
-                FdTable.OpenResult result = context.fds.openResult(path.value(), (int) args[2]);
+                FdTable.OpenResult result = context.fds.openResultV2(path.value(), (int) args[2], guard);
                 return new long[]{result.ok() ? result.fd() : result.error().code()};
             });
         });
@@ -900,14 +905,28 @@ public final class ComputerRuntime {
                 if (len > AbiV2.MAX_IO_CHUNK_BYTES) {
                     return new long[]{AbiV2.EINVAL};
                 }
-                FdTable.ReadResult result = context.fds.readResult(fd, len);
-                if (!result.ok()) {
-                    return new long[]{result.error().code()};
+                if (len == 0) {
+                    FdTable.ReadIntoResult result = context.fds.readInto(fd, new byte[0], 0, 0);
+                    return new long[]{result.ok() ? 0 : result.error().code()};
                 }
-                if (result.data().length > 0) {
-                    instance.memory().write(outPtr, result.data());
+                byte[] buffer = new byte[Math.min(len, IO_CHUNK_BYTES)];
+                int total = 0;
+                while (total < len) {
+                    int want = Math.min(buffer.length, len - total);
+                    FdTable.ReadIntoResult result = context.fds.readInto(fd, buffer, 0, want);
+                    if (!result.ok()) {
+                        return new long[]{result.error().code()};
+                    }
+                    if (result.length() == 0) {
+                        break;
+                    }
+                    instance.memory().write(outPtr + total, buffer, 0, result.length());
+                    total += result.length();
+                    if (result.length() < want) {
+                        break;
+                    }
                 }
-                return new long[]{result.data().length};
+                return new long[]{total};
             });
         });
 
@@ -926,9 +945,24 @@ public final class ComputerRuntime {
                 if (len > AbiV2.MAX_IO_CHUNK_BYTES) {
                     return new long[]{AbiV2.EINVAL};
                 }
-                byte[] payload = len == 0 ? new byte[0] : instance.memory().readBytes(dataPtr, len);
-                FdTable.WriteResult result = context.fds.writeResult(fd, payload);
-                return new long[]{result.ok() ? result.written() : result.error().code()};
+                if (len == 0) {
+                    FdTable.WriteResult result = context.fds.writeResult(fd, new byte[0]);
+                    return new long[]{result.ok() ? 0 : result.error().code()};
+                }
+                int total = 0;
+                while (total < len) {
+                    int want = Math.min(IO_CHUNK_BYTES, len - total);
+                    byte[] payload = instance.memory().readBytes(dataPtr + total, want);
+                    FdTable.WriteResult result = context.fds.writeResult(fd, payload);
+                    if (!result.ok()) {
+                        return new long[]{result.error().code()};
+                    }
+                    total += result.written();
+                    if (result.written() < want) {
+                        break;
+                    }
+                }
+                return new long[]{total};
             });
         });
 
@@ -1016,7 +1050,11 @@ public final class ComputerRuntime {
                 }
                 StringBuilder text = new StringBuilder();
                 for (VirtualFileSystem.Entry entry : entries) {
-                    text.append(entry.name()).append('\n');
+                    text.append(entry.name());
+                    if (entry.directory()) {
+                        text.append('/');
+                    }
+                    text.append('\n');
                 }
                 byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
                 if (bytes.length > outCap) {
@@ -1161,13 +1199,18 @@ public final class ComputerRuntime {
                 if (errCap < 0) {
                     return new long[]{AbiV2.EINVAL};
                 }
-                if (!rangeValid(instance, errPtr, errCap)) {
+                if (errCap > 0 && !rangeValid(instance, errPtr, errCap)) {
                     return new long[]{AbiV2.EFAULT};
                 }
                 byte[] sourceBytes = filesystem.readFileOrRom(source.value());
                 if (sourceBytes == null) {
                     writeErrorText(instance, errPtr, errCap, "not found: " + source.value());
                     return new long[]{AbiV2.ENOENT};
+                }
+                if (sourceBytes.length > VirtualFileSystem.MAX_FILE_SIZE) {
+                    writeErrorText(instance, errPtr, errCap,
+                            "source too large (max " + VirtualFileSystem.MAX_FILE_SIZE + " bytes)");
+                    return new long[]{AbiV2.EFBIG};
                 }
                 byte[] wasm;
                 try {
@@ -1325,6 +1368,11 @@ public final class ComputerRuntime {
     }
 
     private static int mapDeviceError(int code) {
+        if (AbiV2.isHostErrno(code)) {
+            // The -100..-199 block is reserved for host errno values; a device returning
+            // something in that range is a protocol violation, so do not let it spoof ENOENT etc.
+            return AbiV2.EIO;
+        }
         return switch (code) {
             case PeripheralDevice.ERR_NO_DEVICE -> AbiV2.ENODEV;
             case PeripheralDevice.ERR_UNSUPPORTED -> AbiV2.ENOSYS;
@@ -1411,11 +1459,11 @@ public final class ComputerRuntime {
         if (cap <= 0) {
             return;
         }
-        byte[] bytes = message == null ? new byte[0] : message.getBytes(StandardCharsets.UTF_8);
-        int len = Math.min(bytes.length, cap);
-        if (len > 0) {
-            instance.memory().write(ptr, Arrays.copyOf(bytes, len));
-        }
+        String safe = EditorLimits.truncateUtf8(message == null ? "" : message, cap - 1);
+        byte[] bytes = safe.getBytes(StandardCharsets.UTF_8);
+        byte[] terminated = new byte[bytes.length + 1];
+        System.arraycopy(bytes, 0, terminated, 0, bytes.length);
+        instance.memory().write(ptr, terminated);
     }
 
     private static String selectExport(Instance instance, WasmModule module) {

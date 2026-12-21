@@ -156,7 +156,7 @@ class AbiV2Test {
                   (data (i32.const 64) "/etc/hostname")
                   (data (i32.const 96) "missing")
                   (data (i32.const 128) "/etc/new")
-                  (data (i32.const 160) "12345678")
+                  (data (i32.const 160) "1234567890")
                   (func (export "run")
                     ;; file: size=5, flags=writable
                     (if (i32.eq (call $stat (i32.const 0) (i32.const 8) (i32.const 512) (i32.const 16)) (i32.const 0))
@@ -189,9 +189,15 @@ class AbiV2Test {
                       (then (call $print (i32.const 166) (i32.const 1))))
                     ;; mkdir on read-only tree -> EROFS
                     (if (i32.eq (call $mkdir (i32.const 128) (i32.const 8)) (i32.const -103))
-                      (then (call $print (i32.const 167) (i32.const 1))))))
+                      (then (call $print (i32.const 167) (i32.const 1))))
+                    ;; missing path + small buffer: buffer validation (ERANGE) comes first
+                    (if (i32.eq (call $stat (i32.const 96) (i32.const 7) (i32.const 512) (i32.const 8)) (i32.const -117))
+                      (then (call $print (i32.const 168) (i32.const 1))))
+                    ;; invalid path pointer + small buffer: guest memory (EFAULT) comes first
+                    (if (i32.eq (call $stat (i32.const 2147483647) (i32.const 1) (i32.const 512) (i32.const 8)) (i32.const -111))
+                      (then (call $print (i32.const 169) (i32.const 1))))))
                 """;
-        assertEquals("12345678", runWat("stat.wat", wat, filesystem));
+        assertEquals("1234567890", runWat("stat.wat", wat, filesystem));
     }
 
     @Test
@@ -265,12 +271,15 @@ class AbiV2Test {
                           (then (call $print (i32.const 102) (i32.const 1))))))
                     ;; append one byte
                     (local.set $fd (call $open (i32.const 0) (i32.const 8) (i32.const 19)))
-                    (if (i32.ge_s (local.get $fd) (i32.const 0))
-                      (then
-                        (if (i32.eq (call $write (local.get $fd) (i32.const 68) (i32.const 1)) (i32.const 1))
-                          (then
-                            (if (i32.eq (call $close (local.get $fd)) (i32.const 0))
-                              (then (call $print (i32.const 103) (i32.const 1))))))))
+                    (if (i32.lt_s (local.get $fd) (i32.const 0))
+                      (then (return)))
+                    ;; APPEND ignores seek: writing at position 0 still goes to EOF
+                    (if (i32.ne (call $seek (local.get $fd) (i32.const 0) (i32.const 0)) (i32.const 0))
+                      (then (return)))
+                    (if (i32.ne (call $write (local.get $fd) (i32.const 68) (i32.const 1)) (i32.const 1))
+                      (then (return)))
+                    (if (i32.eq (call $close (local.get $fd)) (i32.const 0))
+                      (then (call $print (i32.const 103) (i32.const 1))))
                     ;; closing/reading a bogus fd
                     (if (i32.eq (call $close (i32.const 99)) (i32.const -107))
                       (then (call $print (i32.const 104) (i32.const 1))))
@@ -390,7 +399,7 @@ class AbiV2Test {
                   (data (i32.const 0) "child.wat")
                   (data (i32.const 16) "missing.wat")
                   (data (i32.const 32) "bad.wat")
-                  (data (i32.const 64) "123456")
+                  (data (i32.const 64) "1234567")
                   (data (i32.const 256) "\\00\\02\\00\\00")
                   (data (i32.const 512) "%s")
                   (func (export "run")
@@ -411,10 +420,13 @@ class AbiV2Test {
                       (then (call $print (i32.const 68) (i32.const 1))))
                     ;; one argv entry longer than MAX_ARGV_BYTES -> E2BIG
                     (if (i32.eq (call $exec (i32.const 0) (i32.const 9) (i32.const 256) (i32.const 1)) (i32.const -116))
-                      (then (call $print (i32.const 69) (i32.const 1))))))
+                      (then (call $print (i32.const 69) (i32.const 1))))
+                    ;; negative argc -> EINVAL
+                    (if (i32.eq (call $exec (i32.const 0) (i32.const 9) (i32.const 0) (i32.const -1)) (i32.const -106))
+                      (then (call $print (i32.const 70) (i32.const 1))))))
                 """.formatted(hugeArg);
         String output = runWat("exec.wat", wat, filesystem);
-        assertEquals("CHILD\n123456", output);
+        assertEquals("CHILD\n1234567", output);
     }
 
     @Test
@@ -518,6 +530,11 @@ class AbiV2Test {
                       (br $l))))
                 """;
         ExecutionSession session = new ExecutionSession(5000, null);
+        // Overflow the shared FIFO before the interrupt: the pending interrupt flag must
+        // still be delivered ahead of the queued input.
+        for (int i = 0; i < 1500; i++) {
+            session.events().pushChar('x');
+        }
         StringBuilder out = new StringBuilder();
         AtomicReference<ComputerRuntime.RunResult> result = new AtomicReference<>();
         Thread worker = new Thread(() -> result.set(ComputerRuntime.execute("interrupt.wat",
@@ -605,6 +622,7 @@ class AbiV2Test {
     void readdirRenameUnlinkAndCwdV2() {
         ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
         filesystem.mkdir("dir", false);
+        filesystem.mkdir("dir/sub", false);
         filesystem.writeFile("dir/a.txt", "A".getBytes(StandardCharsets.UTF_8));
         filesystem.writeFile("dir/b.txt", "BB".getBytes(StandardCharsets.UTF_8));
         filesystem.writeFile("file.txt", "hello".getBytes(StandardCharsets.UTF_8));
@@ -656,12 +674,219 @@ class AbiV2Test {
                       (then (call $print (i32.const 102) (i32.const 1))))))
                 """;
         String output = runWat("readdir.wat", wat, filesystem);
-        assertEquals("a.txt\nb.txt\n123/mnt/ssd/tmp4567", output);
+        assertEquals("a.txt\nb.txt\nsub/\n123/mnt/ssd/tmp4567", output);
         assertEquals("/mnt/ssd", filesystem.cwd());
         assertFalse(filesystem.exists("/mnt/ssd/file.txt"));
         assertFalse(filesystem.exists("/mnt/ssd/renamed.txt"));
         assertTrue(filesystem.isFile("/mnt/ssd/dir/a.txt"));
         assertTrue(filesystem.isFile("/mnt/ssd/dir/b.txt"));
+        assertTrue(filesystem.isDirectory("/mnt/ssd/dir/sub"));
+    }
+
+    @Test
+    void fsOpenV2RejectsInvalidFlags() {
+        ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
+        filesystem.writeFile("file.txt", "hello".getBytes(StandardCharsets.UTF_8));
+        String wat = """
+                (module
+                  (import "env" "fs_open_v2" (func $open (param i32 i32 i32) (result i32)))
+                  (import "env" "print" (func $print (param i32 i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "file.txt")
+                  (data (i32.const 16) "12345")
+                  (func (export "run")
+                    ;; flags == 0
+                    (if (i32.eq (call $open (i32.const 0) (i32.const 8) (i32.const 0)) (i32.const -106))
+                      (then (call $print (i32.const 16) (i32.const 1))))
+                    ;; unknown bit 0x20
+                    (if (i32.eq (call $open (i32.const 0) (i32.const 8) (i32.const 32)) (i32.const -106))
+                      (then (call $print (i32.const 17) (i32.const 1))))
+                    ;; CREATE without WRITE
+                    (if (i32.eq (call $open (i32.const 0) (i32.const 8) (i32.const 5)) (i32.const -106))
+                      (then (call $print (i32.const 18) (i32.const 1))))
+                    ;; TRUNC without WRITE
+                    (if (i32.eq (call $open (i32.const 0) (i32.const 8) (i32.const 9)) (i32.const -106))
+                      (then (call $print (i32.const 19) (i32.const 1))))
+                    ;; valid READ
+                    (if (i32.ge_s (call $open (i32.const 0) (i32.const 8) (i32.const 1)) (i32.const 0))
+                      (then (call $print (i32.const 20) (i32.const 1))))))
+                """;
+        assertEquals("12345", runWat("flags.wat", wat, filesystem));
+    }
+
+    @Test
+    void fsSeekV2RejectsNegativePositionAndAllowsSeekingPastEof() {
+        ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
+        filesystem.writeFile("file.txt", "abc".getBytes(StandardCharsets.UTF_8));
+        String wat = """
+                (module
+                  (import "env" "fs_open_v2" (func $open (param i32 i32 i32) (result i32)))
+                  (import "env" "fd_write_v2" (func $write (param i32 i32 i32) (result i32)))
+                  (import "env" "fs_seek_v2" (func $seek (param i32 i32 i32) (result i32)))
+                  (import "env" "fd_close_v2" (func $close (param i32) (result i32)))
+                  (import "env" "print" (func $print (param i32 i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "file.txt")
+                  (data (i32.const 16) "z")
+                  (data (i32.const 32) "12")
+                  (func (export "run")
+                    (local $fd i32)
+                    (local.set $fd (call $open (i32.const 0) (i32.const 8) (i32.const 3)))
+                    ;; negative absolute seek -> EINVAL
+                    (if (i32.eq (call $seek (local.get $fd) (i32.const -1) (i32.const 0)) (i32.const -106))
+                      (then (call $print (i32.const 32) (i32.const 1))))
+                    ;; seek past EOF is allowed; a write there zero-fills the gap
+                    (if (i32.eq (call $seek (local.get $fd) (i32.const 10) (i32.const 0)) (i32.const 10))
+                      (then
+                        (if (i32.eq (call $write (local.get $fd) (i32.const 16) (i32.const 1)) (i32.const 1))
+                          (then (call $print (i32.const 33) (i32.const 1))))))
+                    (drop (call $close (local.get $fd)))))
+                """;
+        assertEquals("12", runWat("seekv2.wat", wat, filesystem));
+        byte[] data = filesystem.readFile("/mnt/ssd/file.txt");
+        assertNotNull(data);
+        assertEquals(11, data.length);
+        assertArrayEquals(new byte[]{'a', 'b', 'c'}, java.util.Arrays.copyOf(data, 3));
+        for (int i = 3; i < 10; i++) {
+            assertEquals(0, data[i], "gap byte " + i);
+        }
+        assertEquals('z', data[10]);
+    }
+
+    @Test
+    void sysExecV2PassesArgvPointerArray() {
+        ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
+        filesystem.writeFile("echoarg.wat", """
+                (module
+                  (import "env" "argv_v2" (func $argv (param i32 i32 i32) (result i32)))
+                  (import "env" "print" (func $print (param i32 i32)))
+                  (memory (export "memory") 1)
+                  (func (export "run")
+                    (local $n i32)
+                    (local.set $n (call $argv (i32.const 0) (i32.const 256) (i32.const 64)))
+                    (call $print (i32.const 256) (local.get $n))))
+                """.getBytes(StandardCharsets.UTF_8));
+        String parent = """
+                (module
+                  (import "env" "sys_exec_v2" (func $exec (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "print" (func $print (param i32 i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "echoarg.wat")
+                  (data (i32.const 16) "hello\\00")
+                  (data (i32.const 32) "\\10\\00\\00\\00")
+                  (data (i32.const 48) "OK\\n")
+                  (func (export "run")
+                    (if (i32.eq (call $exec (i32.const 0) (i32.const 11) (i32.const 32) (i32.const 1)) (i32.const 0))
+                      (then (call $print (i32.const 48) (i32.const 3))))))
+                """;
+        assertEquals("helloOK\n", runWat("argv-exec.wat", parent, filesystem));
+    }
+
+    @Test
+    void sysExecV2ClosesDescriptorsOwnedByFailedChild() {
+        ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
+        filesystem.writeFile("child.wat", """
+                (module
+                  (import "env" "fs_open_v2" (func $open (param i32 i32 i32) (result i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "leak.bin")
+                  (func (export "run")
+                    (drop (call $open (i32.const 0) (i32.const 8) (i32.const 7)))
+                    (unreachable)))
+                """.getBytes(StandardCharsets.UTF_8));
+        String parent = """
+                (module
+                  (import "env" "sys_exec_v2" (func $exec (param i32 i32 i32 i32) (result i32)))
+                  (import "env" "fs_open_v2" (func $open (param i32 i32 i32) (result i32)))
+                  (import "env" "print" (func $print (param i32 i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "child.wat")
+                  (data (i32.const 16) "fd.bin")
+                  (data (i32.const 32) "OK\\n")
+                  (data (i32.const 48) "FAIL\\n")
+                  (func (export "run")
+                    (local $i i32)
+                    (local $fd i32)
+                    (if (i32.ne (call $exec (i32.const 0) (i32.const 9) (i32.const 0) (i32.const 0)) (i32.const -113))
+                      (then (call $print (i32.const 48) (i32.const 5)) (return)))
+                    (loop $l
+                      (local.set $fd (call $open (i32.const 16) (i32.const 6) (i32.const 7)))
+                      (if (i32.lt_s (local.get $fd) (i32.const 0))
+                        (then (call $print (i32.const 48) (i32.const 5)) (return)))
+                      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                      (br_if $l (i32.lt_u (local.get $i) (i32.const 64))))
+                    (call $print (i32.const 32) (i32.const 3))))
+                """;
+        assertEquals("OK\n", runWat("leak.wat", parent, filesystem));
+    }
+
+    @Test
+    void devInfoV2TruncatesNameAtUtf8BoundaryAndPrioritizesBufferErrors() {
+        ComputerFilesystem filesystem = filesystemWith();
+        NamedDevice device = new NamedDevice("a" + "ж".repeat(40));
+        String wat = """
+                (module
+                  (import "env" "dev_info_v2" (func $info (param i32 i32 i32) (result i32)))
+                  (import "env" "dev_poll_v2" (func $poll (param i32 i32 i32) (result i32)))
+                  (import "env" "print" (func $print (param i32 i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "123")
+                  (func (export "run")
+                    (if (i32.ne (call $info (i32.const 0) (i32.const 512) (i32.const 80)) (i32.const 0))
+                      (then (return)))
+                    (if (i32.ne (i32.load (i32.const 512)) (i32.const 99)) (then (return)))
+                    (if (i32.ne (i32.load (i32.const 516)) (i32.const 7)) (then (return)))
+                    (if (i32.ne (i32.load (i32.const 520)) (i32.const 3)) (then (return)))
+                    (if (i32.ne (i32.load (i32.const 524)) (i32.const 63)) (then (return)))
+                    (if (i32.ne (i32.load8_u (i32.const 528)) (i32.const 97)) (then (return)))
+                    (if (i32.ne (i32.load8_u (i32.const 590)) (i32.const 182)) (then (return)))
+                    (call $print (i32.const 0) (i32.const 1))
+                    ;; buffer validation (ERANGE) happens before slot lookup (ENODEV)
+                    (if (i32.eq (call $info (i32.const 99) (i32.const 512) (i32.const 79)) (i32.const -117))
+                      (then (call $print (i32.const 1) (i32.const 1))))
+                    ;; guest memory validation (EFAULT) happens before slot lookup
+                    (if (i32.eq (call $poll (i32.const 99) (i32.const 2147483647) (i32.const 16)) (i32.const -111))
+                      (then (call $print (i32.const 2) (i32.const 1))))))
+                """;
+        StringBuilder out = new StringBuilder();
+        ComputerRuntime.RunResult result = ComputerRuntime.execute("utf8name.wat",
+                wat.getBytes(StandardCharsets.UTF_8), List.of(), filesystem, out::append,
+                ComputerRuntime.ExecutionLimits.defaults(), new RunGuard(), List.of(device));
+        assertTrue(result.ok(), result.error());
+        assertEquals("123", out.toString());
+    }
+
+    @Test
+    void sysCompileWatV2NulTerminatesErrorTextAndAllowsZeroErrorCapacity() {
+        ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
+        filesystem.writeFile("bad.wat", "(module".getBytes(StandardCharsets.UTF_8));
+        String wat = """
+                (module
+                  (import "env" "sys_compile_wat_v2" (func $compile (param i32 i32 i32 i32 i32 i32) (result i32)))
+                  (import "env" "print" (func $print (param i32 i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "bad.wat")
+                  (data (i32.const 16) "out.wasm")
+                  (data (i32.const 40) "1")
+                  (func (export "run")
+                    ;; err_cap == 0 skips the error buffer entirely, even with a bogus err_ptr
+                    (if (i32.eq (call $compile (i32.const 0) (i32.const 7) (i32.const 16) (i32.const 8)
+                                        (i32.const 2147483647) (i32.const 0)) (i32.const -106))
+                      (then (call $print (i32.const 40) (i32.const 1))))
+                    ;; 32-byte error buffer receives truncated UTF-8 + NUL + zero padding
+                    (drop (call $compile (i32.const 0) (i32.const 7) (i32.const 16) (i32.const 8)
+                                  (i32.const 128) (i32.const 32)))
+                    (call $print (i32.const 128) (i32.const 32))))
+                """;
+        String output = runWat("compile-error.wat", wat, filesystem);
+        assertTrue(output.startsWith("1"), output);
+        String raw = output.substring(1);
+        assertEquals(32, raw.length(), "error buffer must be printed in full");
+        int nul = raw.indexOf('\0');
+        assertTrue(nul > 0, "error text must be non-empty and NUL-terminated");
+        for (int i = nul; i < raw.length(); i++) {
+            assertEquals('\0', raw.charAt(i), "bytes after the terminator must stay zero at " + i);
+        }
     }
 
     @Test
@@ -689,5 +914,43 @@ class AbiV2Test {
         byte[] compiled = filesystem.readFile("/mnt/ssd/out.wasm");
         assertNotNull(compiled);
         assertArrayEquals(new byte[]{0, 'a', 's', 'm'}, java.util.Arrays.copyOf(compiled, 4));
+    }
+
+    private static final class NamedDevice implements PeripheralDevice {
+        private final String name;
+
+        private NamedDevice(String name) {
+            this.name = name;
+        }
+
+        @Override
+        public int typeId() {
+            return 99;
+        }
+
+        @Override
+        public String name() {
+            return name;
+        }
+
+        @Override
+        public int abiVersion() {
+            return 7;
+        }
+
+        @Override
+        public int status() {
+            return 3;
+        }
+
+        @Override
+        public int ioctl(int cmd, byte[] request, byte[] response) {
+            return ERR_UNSUPPORTED;
+        }
+
+        @Override
+        public int poll(byte[] out) {
+            return 0;
+        }
     }
 }

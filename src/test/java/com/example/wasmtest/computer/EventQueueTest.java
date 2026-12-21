@@ -5,8 +5,10 @@ import org.junit.jupiter.api.Test;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -78,15 +80,38 @@ class EventQueueTest {
     }
 
     @Test
-    void pasteIsTruncatedToMaximum() {
+    void longPasteIsSplitOnUtf8Boundaries() {
         EventQueue queue = new EventQueue(4);
         queue.pushPaste("a".repeat(5000));
-        EventQueue.Pull pull = queue.pull(0, 5000, new RunGuard());
-        assertEquals(EventQueue.PULL_EVENT, pull.status());
-        ByteBuffer buffer = ByteBuffer.wrap(pull.data()).order(ByteOrder.LITTLE_ENDIAN);
-        assertEquals(AbiV2.EV_PASTE, buffer.getInt());
-        assertEquals(AbiV2.MAX_EVENT_PASTE_BYTES, buffer.getInt());
-        assertEquals(8 + AbiV2.MAX_EVENT_PASTE_BYTES, pull.data().length);
+        EventQueue.Pull first = queue.pull(0, AbiV2.MAX_EVENT_BYTES, new RunGuard());
+        assertEquals(EventQueue.PULL_EVENT, first.status());
+        assertEquals(AbiV2.MAX_EVENT_PASTE_BYTES, payloadLength(first.data()));
+        EventQueue.Pull second = queue.pull(0, AbiV2.MAX_EVENT_BYTES, new RunGuard());
+        assertEquals(EventQueue.PULL_EVENT, second.status());
+        assertEquals(5000 - AbiV2.MAX_EVENT_PASTE_BYTES, payloadLength(second.data()));
+        assertEquals(0, queue.size());
+
+        // Multi-byte characters are never split across EV_PASTE events.
+        EventQueue multibyte = new EventQueue(8);
+        String text = "ї".repeat(3000);
+        multibyte.pushPaste(text);
+        StringBuilder reassembled = new StringBuilder();
+        int events = 0;
+        while (multibyte.size() > 0) {
+            EventQueue.Pull pull = multibyte.pull(0, AbiV2.MAX_EVENT_BYTES, new RunGuard());
+            assertEquals(EventQueue.PULL_EVENT, pull.status());
+            assertEquals(AbiV2.EV_PASTE, ByteBuffer.wrap(pull.data()).order(ByteOrder.LITTLE_ENDIAN).getInt());
+            int payloadLength = payloadLength(pull.data());
+            assertTrue(payloadLength <= AbiV2.MAX_EVENT_PASTE_BYTES);
+            reassembled.append(new String(pull.data(), 8, payloadLength, StandardCharsets.UTF_8));
+            events++;
+        }
+        assertEquals(2, events, "6000 UTF-8 bytes must split into two events");
+        assertEquals(text, reassembled.toString());
+    }
+
+    private static int payloadLength(byte[] encodedEvent) {
+        return ByteBuffer.wrap(encodedEvent).order(ByteOrder.LITTLE_ENDIAN).getInt(4);
     }
 
     @Test
@@ -124,5 +149,25 @@ class EventQueueTest {
         second.getInt();
         assertEquals('3', second.getInt());
         assertTrue(queue.size() == 0);
+    }
+
+    @Test
+    void pendingInterruptIsDeliveredBeforeQueuedEventsAndNotConsumedFromQueue() {
+        EventQueue queue = new EventQueue(8);
+        queue.pushChar('A');
+        AtomicBoolean pending = new AtomicBoolean(true);
+        EventQueue.Pull interrupt = queue.pull(0, 64, new RunGuard(), () -> pending.getAndSet(false));
+        assertEquals(EventQueue.PULL_EVENT, interrupt.status());
+        ByteBuffer buffer = ByteBuffer.wrap(interrupt.data()).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(AbiV2.EV_INTERRUPT, buffer.getInt());
+        assertEquals(0, buffer.getInt());
+        assertEquals(8, interrupt.data().length);
+        assertEquals(1, queue.size(), "the queued EV_CHAR must remain");
+        assertFalse(pending.get());
+
+        EventQueue.Pull next = queue.pull(0, 64, new RunGuard(), () -> pending.getAndSet(false));
+        assertEquals(EventQueue.PULL_EVENT, next.status());
+        assertEquals(AbiV2.EV_CHAR,
+                ByteBuffer.wrap(next.data()).order(ByteOrder.LITTLE_ENDIAN).getInt());
     }
 }

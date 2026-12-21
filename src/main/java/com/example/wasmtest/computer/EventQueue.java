@@ -4,6 +4,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.function.BooleanSupplier;
 
 /**
  * Bounded FIFO queue of raw input events for one computer session. Events are encoded
@@ -85,10 +87,26 @@ public final class EventQueue {
 
     public synchronized void pushPaste(byte[] utf8) {
         byte[] source = utf8 == null ? new byte[0] : utf8;
-        int length = Math.min(source.length, AbiV2.MAX_EVENT_PASTE_BYTES);
-        byte[] payload = new byte[length];
-        System.arraycopy(source, 0, payload, 0, length);
-        offer(new Event(AbiV2.EV_PASTE, payload));
+        if (source.length == 0) {
+            return;
+        }
+        int offset = 0;
+        while (offset < source.length) {
+            int end = Math.min(source.length, offset + AbiV2.MAX_EVENT_PASTE_BYTES);
+            if (end < source.length) {
+                // Never split a UTF-8 sequence: back up to the leading byte of the character
+                // that would straddle the chunk boundary.
+                int boundary = end;
+                while (boundary > offset && (source[boundary] & 0xC0) == 0x80) {
+                    boundary--;
+                }
+                if (boundary > offset) {
+                    end = boundary;
+                }
+            }
+            offer(new Event(AbiV2.EV_PASTE, Arrays.copyOfRange(source, offset, end)));
+            offset = end;
+        }
     }
 
     public synchronized void pushPaste(String text) {
@@ -133,6 +151,11 @@ public final class EventQueue {
         notifyAll();
     }
 
+    /** Wakes a thread blocked in {@link #pull} (for example when an interrupt becomes pending). */
+    public synchronized void wake() {
+        notifyAll();
+    }
+
     /** Non-blocking removal of the oldest event, or {@code null} when the queue is empty. */
     public synchronized Event poll() {
         return queue.pollFirst();
@@ -150,8 +173,25 @@ public final class EventQueue {
      * @param timeoutMs {@code 0} non-blocking, {@code > 0} bounded wait, {@code < 0} infinite
      */
     public synchronized Pull pull(int timeoutMs, int cap, RunGuard guard) {
+        return pull(timeoutMs, cap, guard, null);
+    }
+
+    /**
+     * Variant used by {@code ev_pull}: a pending interrupt is delivered as an
+     * {@code EV_INTERRUPT} event before any queued input and without being placed in the
+     * evictable FIFO. {@code interruptRequested} is consulted only when the buffer can hold
+     * an empty interrupt event.
+     *
+     * @param timeoutMs {@code 0} non-blocking, {@code > 0} bounded wait, {@code < 0} infinite
+     */
+    public synchronized Pull pull(int timeoutMs, int cap, RunGuard guard,
+                                   BooleanSupplier interruptRequested) {
         guard.requireActive();
         if (timeoutMs == 0) {
+            Pull interrupt = pollInterrupt(interruptRequested, cap);
+            if (interrupt != null) {
+                return interrupt;
+            }
             if (queue.isEmpty()) {
                 return Pull.timeout();
             }
@@ -162,6 +202,10 @@ public final class EventQueue {
                 : System.nanoTime() + timeoutMs * 1_000_000L;
         while (true) {
             guard.requireActive();
+            Pull interrupt = pollInterrupt(interruptRequested, cap);
+            if (interrupt != null) {
+                return interrupt;
+            }
             if (!queue.isEmpty()) {
                 return takeHeadIfFits(cap);
             }
@@ -182,6 +226,16 @@ public final class EventQueue {
                 throw new IllegalStateException("event wait interrupted", e);
             }
         }
+    }
+
+    private static Pull pollInterrupt(BooleanSupplier interruptRequested, int cap) {
+        if (interruptRequested == null || cap < AbiV2.EVENT_HEADER_SIZE) {
+            return null;
+        }
+        if (!interruptRequested.getAsBoolean()) {
+            return null;
+        }
+        return Pull.event(new Event(AbiV2.EV_INTERRUPT, new byte[0]).encode());
     }
 
     private Pull takeHeadIfFits(int cap) {

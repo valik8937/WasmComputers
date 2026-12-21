@@ -183,4 +183,30 @@ class VirtualFileSystemRangeTest {
         assertTrue(recreated.ok(), recreated.error() == null ? "" : recreated.error().message());
         assertEquals("new", new String(filesystem.readFile("/mnt/ssd/gone.bin"), StandardCharsets.UTF_8));
     }
+
+    @Test
+    void closeOwnedByClosesOnlyDescriptorsOfOneProcess() {
+        ComputerFilesystem filesystem = filesystemWith(ComponentType.SSD);
+        FdTable table = new FdTable(filesystem);
+        Object parent = new Object();
+        Object child = new Object();
+
+        FdTable.OpenResult parentFd = table.openResultLegacy("parent.bin",
+                FdTable.OPEN_READ | FdTable.OPEN_WRITE | FdTable.OPEN_CREATE, parent);
+        FdTable.OpenResult childFd = table.openResultLegacy("child.bin",
+                FdTable.OPEN_READ | FdTable.OPEN_WRITE | FdTable.OPEN_CREATE, child);
+        FdTable.OpenResult childFd2 = table.openResultLegacy("child2.bin",
+                FdTable.OPEN_READ | FdTable.OPEN_WRITE | FdTable.OPEN_CREATE, child);
+        assertTrue(parentFd.ok());
+        assertTrue(childFd.ok());
+        assertTrue(childFd2.ok());
+        assertEquals(3, table.size());
+
+        assertEquals(2, table.closeOwnedBy(child));
+        assertEquals(1, table.size());
+        assertTrue(table.readResult(parentFd.fd(), 1).ok(), "parent descriptor must stay open");
+        assertEquals(AbiV2.EBADF, table.readResult(childFd.fd(), 1).error().code());
+        assertEquals(AbiV2.EBADF, table.readResult(childFd2.fd(), 1).error().code());
+        assertEquals(0, table.closeOwnedBy(null));
+    }
 }

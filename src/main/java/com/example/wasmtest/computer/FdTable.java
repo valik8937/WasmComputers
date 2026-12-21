@@ -49,6 +49,13 @@ public final class FdTable {
         }
     }
 
+    /** Result of a read into a caller-supplied buffer. */
+    public record ReadIntoResult(int length, FsError error) {
+        public boolean ok() {
+            return error == null;
+        }
+    }
+
     /** Result of a write: bytes written or a typed error. */
     public record WriteResult(int written, FsError error) {
         public boolean ok() {
@@ -68,13 +75,16 @@ public final class FdTable {
         final boolean readable;
         final boolean writable;
         final boolean append;
+        final Object owner;
         long position;
 
-        Entry(String absolutePath, boolean readable, boolean writable, boolean append, long position) {
+        Entry(String absolutePath, boolean readable, boolean writable, boolean append,
+              Object owner, long position) {
             this.absolutePath = absolutePath;
             this.readable = readable;
             this.writable = writable;
             this.append = append;
+            this.owner = owner;
             this.position = position;
         }
     }
@@ -99,19 +109,40 @@ public final class FdTable {
 
     /** Typed variant of {@link #open(String, int)}. */
     public synchronized OpenResult openResult(String path, int flags) {
+        return openInternal(path, flags, null, false);
+    }
+
+    /** Legacy v1 open semantics (unknown bits ignored, CREATE/TRUNC without WRITE ignored). */
+    public synchronized OpenResult openResultLegacy(String path, int flags, Object owner) {
+        return openInternal(path, flags, owner, false);
+    }
+
+    /**
+     * Strict v2 open semantics: rejects unknown flag bits and CREATE/TRUNC without WRITE.
+     * The owner token lets the runtime close a process's descriptors when it exits.
+     */
+    public synchronized OpenResult openResultV2(String path, int flags, Object owner) {
+        return openInternal(path, flags, owner, true);
+    }
+
+    private OpenResult openInternal(String path, int flags, Object owner, boolean strict) {
         if (closed) {
             return new OpenResult(-1, FsError.of(AbiV2.EBADF, "Bad file descriptor"));
         }
         if (path == null || path.isEmpty()) {
             return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Invalid path"));
         }
-        if ((flags & ~VALID_FLAGS) != 0) {
+        if (strict && (flags & ~VALID_FLAGS) != 0) {
             return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Invalid open flags"));
         }
         boolean readable = (flags & OPEN_READ) != 0;
         boolean writable = (flags & OPEN_WRITE) != 0;
         if (!readable && !writable) {
             return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Invalid open flags"));
+        }
+        if (strict && ((flags & (OPEN_CREATE | OPEN_TRUNC)) != 0) && !writable) {
+            return new OpenResult(-1,
+                    FsError.of(AbiV2.EINVAL, "Create/truncate requires write access"));
         }
         String absolute = filesystem.resolve(path);
         if (filesystem.isDirectory(absolute)) {
@@ -148,7 +179,7 @@ public final class FdTable {
         }
         boolean append = (flags & OPEN_APPEND) != 0;
         long position = append || (flags & OPEN_TRUNC) != 0 ? filesystem.size(absolute) : 0L;
-        entries.put(fd, new Entry(absolute, readable, writable, append, position));
+        entries.put(fd, new Entry(absolute, readable, writable, append, owner, position));
         return new OpenResult(fd, null);
     }
 
@@ -193,6 +224,33 @@ public final class FdTable {
         }
         entry.position += range.data().length;
         return new ReadResult(range.data(), null);
+    }
+
+    /**
+     * Reads up to {@code length} bytes directly into {@code dst[dstOffset..]}, advancing the
+     * descriptor position by the number of bytes read.
+     */
+    public synchronized ReadIntoResult readInto(int fd, byte[] dst, int dstOffset, int length) {
+        Entry entry = entries.get(fd);
+        if (entry == null) {
+            return new ReadIntoResult(0, FsError.of(AbiV2.EBADF, "Bad file descriptor"));
+        }
+        if (!entry.readable) {
+            return new ReadIntoResult(0, FsError.of(AbiV2.EBADF, "File not open for reading"));
+        }
+        if (length < 0 || dst == null || dstOffset < 0 || dstOffset + length > dst.length) {
+            return new ReadIntoResult(0, FsError.of(AbiV2.EINVAL, "Invalid read range"));
+        }
+        if (length == 0) {
+            return new ReadIntoResult(0, null);
+        }
+        ComputerFilesystem.RangeReadInto range = filesystem.readRangeInto(
+                entry.absolutePath, entry.position, dst, dstOffset, length);
+        if (range.error() != null) {
+            return new ReadIntoResult(0, range.error());
+        }
+        entry.position += range.length();
+        return new ReadIntoResult(range.length(), null);
     }
 
     /**
@@ -294,6 +352,22 @@ public final class FdTable {
     public synchronized void closeAll() {
         entries.clear();
         closed = true;
+    }
+
+    /**
+     * Closes only descriptors opened by one process token (for example a nested
+     * {@code sys_exec} child's {@link RunGuard}) so a crashed child cannot leak descriptors
+     * into the parent's shared table.
+     *
+     * @return how many descriptors were closed
+     */
+    public synchronized int closeOwnedBy(Object owner) {
+        if (owner == null) {
+            return 0;
+        }
+        int before = entries.size();
+        entries.entrySet().removeIf(entry -> entry.getValue().owner == owner);
+        return before - entries.size();
     }
 
     public synchronized int size() {
