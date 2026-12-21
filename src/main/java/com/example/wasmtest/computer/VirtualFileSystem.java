@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.LinkedHashMap;
@@ -80,6 +81,11 @@ public final class VirtualFileSystem {
         return true;
     }
 
+    /** Public normalisation helper for menus and tests. */
+    public static String normalizePath(String path) {
+        return normalize(path);
+    }
+
     /** Normalises a single-drive path to an absolute path with no "." or ".." segments. */
     private static String normalize(String path) {
         if (path == null || path.isEmpty()) {
@@ -115,18 +121,22 @@ public final class VirtualFileSystem {
         return normalizedPath.substring(1).split("/");
     }
 
-    private static String validateNewPath(String normalizedPath) {
+    private static FsError validateNewPath(String normalizedPath) {
         if (normalizedPath.length() > MAX_PATH_LENGTH) {
-            return "Path too long (max " + MAX_PATH_LENGTH + " chars)";
+            return FsError.of(AbiV2.ENAMETOOLONG,
+                    "Path too long (max " + MAX_PATH_LENGTH + " chars)");
         }
         String[] parts = segments(normalizedPath);
         if (parts.length > MAX_DEPTH) {
-            return "Path too deep (max " + MAX_DEPTH + " levels)";
+            return FsError.of(AbiV2.ENAMETOOLONG,
+                    "Path too deep (max " + MAX_DEPTH + " levels)");
         }
         for (String part : parts) {
             if (!isValidName(part)) {
-                return "Invalid file name '" + part + "' (allowed: letters, digits, _ - . + ; max "
-                        + MAX_NAME_LENGTH + " chars)";
+                int code = part.length() > MAX_NAME_LENGTH ? AbiV2.ENAMETOOLONG : AbiV2.EINVAL;
+                return FsError.of(code, "Invalid file name '" + part
+                        + "' (allowed: letters, digits, _ - . + ; max "
+                        + MAX_NAME_LENGTH + " chars)");
             }
         }
         return null;
@@ -182,53 +192,133 @@ public final class VirtualFileSystem {
      * @return {@code null} on success or a human readable error message.
      */
     public synchronized String writeFile(String path, byte[] data) {
+        FsError error = writeFileResult(path, data);
+        return error == null ? null : error.message();
+    }
+
+    /** Typed variant of {@link #writeFile(String, byte[])}. */
+    public synchronized FsError writeFileResult(String path, byte[] data) {
         String normalized = normalize(path);
         if (normalized.equals("/")) {
-            return "Is a directory";
+            return FsError.of(AbiV2.EISDIR, "Is a directory");
         }
-        String invalid = validateNewPath(normalized);
+        FsError invalid = validateNewPath(normalized);
         if (invalid != null) {
             return invalid;
         }
         byte[] bytes = data == null ? new byte[0] : data;
         if (bytes.length > MAX_FILE_SIZE) {
-            return "File too large (max " + MAX_FILE_SIZE + " bytes)";
+            return FsError.of(AbiV2.EFBIG,
+                    "File too large (max " + MAX_FILE_SIZE + " bytes)");
         }
         String[] parts = segments(normalized);
         Node directory = root;
         for (int i = 0; i < parts.length - 1; i++) {
             Node child = directory.children.get(parts[i]);
             if (child == null) {
-                return "No such file or directory";
+                return FsError.of(AbiV2.ENOENT, "No such file or directory");
             }
             if (!child.directory) {
-                return "Not a directory";
+                return FsError.of(AbiV2.ENOTDIR, "Not a directory");
             }
             directory = child;
         }
         String name = parts[parts.length - 1];
         Node existing = directory.children.get(name);
         if (existing != null && existing.directory) {
-            return "Is a directory";
+            return FsError.of(AbiV2.EISDIR, "Is a directory");
         }
         if (existing == null) {
             if (directory.children.size() >= MAX_CHILDREN) {
-                return "Directory full (max " + MAX_CHILDREN + " entries)";
+                return FsError.of(AbiV2.ENOSPC,
+                        "Directory full (max " + MAX_CHILDREN + " entries)");
             }
             if (countNodes(root) >= MAX_NODES) {
-                return "Filesystem full (too many entries)";
+                return FsError.of(AbiV2.ENOSPC, "Filesystem full (too many entries)");
             }
         }
         int oldSize = existing == null ? 0 : existing.data.length;
         int newUsed = usedBytes() - oldSize + bytes.length;
         if (newUsed > capacityBytes) {
-            return "Disk full (" + newUsed + " > " + capacityBytes + " bytes)";
+            return FsError.of(AbiV2.ENOSPC,
+                    "Disk full (" + newUsed + " > " + capacityBytes + " bytes)");
         }
         if (existing == null) {
             existing = new Node(false);
             directory.children.put(name, existing);
         }
         existing.data = bytes.clone();
+        dirty = true;
+        return null;
+    }
+
+    /** Result of a range read: {@code data} is the requested slice, {@code error} is {@code null} on success. */
+    public record RangeRead(byte[] data, FsError error) {
+        public boolean ok() {
+            return error == null;
+        }
+    }
+
+    /**
+     * Reads at most {@code length} bytes starting at {@code offset} without copying the whole
+     * file. Returns fewer bytes at end-of-file and an empty slice when {@code offset} is at or
+     * past the end.
+     */
+    public synchronized RangeRead readRange(String path, long offset, int length) {
+        if (offset < 0 || length < 0) {
+            return new RangeRead(new byte[0], FsError.of(AbiV2.EINVAL, "Invalid range"));
+        }
+        Node node = find(normalize(path));
+        if (node == null) {
+            return new RangeRead(new byte[0], FsError.of(AbiV2.ENOENT, "No such file or directory"));
+        }
+        if (node.directory) {
+            return new RangeRead(new byte[0], FsError.of(AbiV2.EISDIR, "Is a directory"));
+        }
+        if (offset >= node.data.length || length == 0) {
+            return new RangeRead(new byte[0], null);
+        }
+        int start = (int) offset;
+        int count = Math.min(length, node.data.length - start);
+        return new RangeRead(Arrays.copyOfRange(node.data, start, start + count), null);
+    }
+
+    /**
+     * Writes {@code data} at {@code offset} without reading the whole file. A write fully inside
+     * the existing size is copied in place; extending the file allocates the new size once and
+     * zero-fills the gap. The file itself must already exist (create it via {@link #writeFile}).
+     */
+    public synchronized FsError writeRange(String path, long offset, byte[] data) {
+        if (offset < 0) {
+            return FsError.of(AbiV2.EINVAL, "Invalid range");
+        }
+        Node node = find(normalize(path));
+        if (node == null) {
+            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+        }
+        if (node.directory) {
+            return FsError.of(AbiV2.EISDIR, "Is a directory");
+        }
+        byte[] payload = data == null ? new byte[0] : data;
+        if (payload.length == 0) {
+            return null;
+        }
+        long end = offset + payload.length;
+        if (end > MAX_FILE_SIZE) {
+            return FsError.of(AbiV2.EFBIG,
+                    "File too large (max " + MAX_FILE_SIZE + " bytes)");
+        }
+        int oldLength = node.data.length;
+        int newLength = (int) Math.max(oldLength, end);
+        if (newLength != oldLength) {
+            int newUsed = usedBytes() - oldLength + newLength;
+            if (newUsed > capacityBytes) {
+                return FsError.of(AbiV2.ENOSPC,
+                        "Disk full (" + newUsed + " > " + capacityBytes + " bytes)");
+            }
+            node.data = Arrays.copyOf(node.data, newLength);
+        }
+        System.arraycopy(payload, 0, node.data, (int) offset, payload.length);
         dirty = true;
         return null;
     }
@@ -250,11 +340,17 @@ public final class VirtualFileSystem {
      * @return {@code null} on success or a human readable error message.
      */
     public synchronized String mkdir(String path, boolean parents) {
+        FsError error = mkdirResult(path, parents);
+        return error == null ? null : error.message();
+    }
+
+    /** Typed variant of {@link #mkdir(String, boolean)}. */
+    public synchronized FsError mkdirResult(String path, boolean parents) {
         String normalized = normalize(path);
         if (normalized.equals("/")) {
-            return parents ? null : "File exists";
+            return parents ? null : FsError.of(AbiV2.EEXIST, "File exists");
         }
-        String invalid = validateNewPath(normalized);
+        FsError invalid = validateNewPath(normalized);
         if (invalid != null) {
             return invalid;
         }
@@ -265,21 +361,24 @@ public final class VirtualFileSystem {
             Node child = directory.children.get(part);
             if (child == null) {
                 if (!parents && i < parts.length - 1) {
-                    return "No such file or directory";
+                    return FsError.of(AbiV2.ENOENT, "No such file or directory");
                 }
                 if (directory.children.size() >= MAX_CHILDREN) {
-                    return "Directory full (max " + MAX_CHILDREN + " entries)";
+                    return FsError.of(AbiV2.ENOSPC,
+                            "Directory full (max " + MAX_CHILDREN + " entries)");
                 }
                 if (countNodes(root) >= MAX_NODES) {
-                    return "Filesystem full (too many entries)";
+                    return FsError.of(AbiV2.ENOSPC, "Filesystem full (too many entries)");
                 }
                 child = new Node(true);
                 directory.children.put(part, child);
                 dirty = true;
             } else if (!child.directory) {
-                return i == parts.length - 1 ? "File exists" : "Not a directory";
+                return i == parts.length - 1
+                        ? FsError.of(AbiV2.EEXIST, "File exists")
+                        : FsError.of(AbiV2.ENOTDIR, "Not a directory");
             } else if (i == parts.length - 1 && !parents) {
-                return "File exists";
+                return FsError.of(AbiV2.EEXIST, "File exists");
             }
             directory = child;
         }
@@ -292,31 +391,87 @@ public final class VirtualFileSystem {
      * @return {@code null} on success or a human readable error message.
      */
     public synchronized String delete(String path, boolean recursive) {
+        FsError error = deleteResult(path, recursive);
+        return error == null ? null : error.message();
+    }
+
+    /** Typed variant of {@link #delete(String, boolean)}. */
+    public synchronized FsError deleteResult(String path, boolean recursive) {
         String normalized = normalize(path);
         if (normalized.equals("/")) {
-            return "Cannot remove root directory";
+            return FsError.of(AbiV2.EBUSY, "Cannot remove root directory");
         }
         String[] parts = segments(normalized);
         Node directory = root;
         for (int i = 0; i < parts.length - 1; i++) {
             Node child = directory.children.get(parts[i]);
             if (child == null) {
-                return "No such file or directory";
+                return FsError.of(AbiV2.ENOENT, "No such file or directory");
             }
             if (!child.directory) {
-                return "Not a directory";
+                return FsError.of(AbiV2.ENOTDIR, "Not a directory");
             }
             directory = child;
         }
         String name = parts[parts.length - 1];
         Node target = directory.children.get(name);
         if (target == null) {
-            return "No such file or directory";
+            return FsError.of(AbiV2.ENOENT, "No such file or directory");
         }
         if (target.directory && !target.children.isEmpty() && !recursive) {
-            return "Directory not empty";
+            return FsError.of(AbiV2.ENOTEMPTY, "Directory not empty");
         }
         directory.children.remove(name);
+        dirty = true;
+        return null;
+    }
+
+    /**
+     * Renames a file or directory inside its current parent directory.
+     *
+     * @return {@code null} on success or a human readable error message.
+     */
+    public synchronized String rename(String path, String newName) {
+        FsError error = renameResult(path, newName);
+        return error == null ? null : error.message();
+    }
+
+    /** Typed variant of {@link #rename(String, String)}. */
+    public synchronized FsError renameResult(String path, String newName) {
+        String normalized = normalize(path);
+        if (normalized.equals("/")) {
+            return FsError.of(AbiV2.EBUSY, "Cannot rename root directory");
+        }
+        if (!isValidName(newName)) {
+            int code = newName != null && newName.length() > MAX_NAME_LENGTH
+                    ? AbiV2.ENAMETOOLONG : AbiV2.EINVAL;
+            return FsError.of(code, "Invalid file name '" + newName
+                    + "' (allowed: letters, digits, _ - . + ; max "
+                    + MAX_NAME_LENGTH + " chars)");
+        }
+        String parentPath = dirname(normalized);
+        String oldName = basename(normalized);
+        String targetPath = childPath(parentPath, newName);
+        FsError invalid = validateNewPath(targetPath);
+        if (invalid != null) {
+            return invalid;
+        }
+        Node directory = find(parentPath);
+        if (directory == null || !directory.directory) {
+            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+        }
+        Node target = directory.children.get(oldName);
+        if (target == null) {
+            return FsError.of(AbiV2.ENOENT, "No such file or directory");
+        }
+        if (oldName.equals(newName)) {
+            return null;
+        }
+        if (directory.children.containsKey(newName)) {
+            return FsError.of(AbiV2.EEXIST, "File exists");
+        }
+        directory.children.remove(oldName);
+        directory.children.put(newName, target);
         dirty = true;
         return null;
     }
@@ -482,6 +637,43 @@ public final class VirtualFileSystem {
             return file;
         }
         throw new IOException("Unknown filesystem node type");
+    }
+
+    /** Builds a normalised child path from a directory path and a single file/folder name. */
+    public static String childPath(String directory, String name) {
+        String dir = normalize(directory);
+        if (dir.equals("/")) {
+            return "/" + name;
+        }
+        return dir + "/" + name;
+    }
+
+    /**
+     * Converts a local OS file name into a valid drive name for drag-and-drop uploads.
+     * Characters outside the allowed set are replaced with underscores; names longer than
+     * {@link #MAX_NAME_LENGTH} are shortened while keeping a short extension when possible.
+     */
+    public static String sanitizeName(String raw) {
+        String source = raw == null ? "" : raw.trim();
+        StringBuilder builder = new StringBuilder(source.length());
+        for (int i = 0; i < source.length(); i++) {
+            char c = source.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-' || c == '.' || c == '+';
+            builder.append(ok ? c : '_');
+        }
+        String name = builder.toString();
+        if (name.isEmpty() || name.equals(".") || name.equals("..")) {
+            name = "file";
+        }
+        if (name.length() > MAX_NAME_LENGTH) {
+            int dot = name.lastIndexOf('.');
+            String extension = dot > 0 && name.length() - dot <= 8 ? name.substring(dot) : "";
+            String base = extension.isEmpty() ? name : name.substring(0, dot);
+            int keep = Math.max(1, MAX_NAME_LENGTH - extension.length());
+            name = base.substring(0, Math.min(base.length(), keep)) + extension;
+        }
+        return name;
     }
 
     /** Normalises an editor file name and adds ".wat" when it has no extension. */

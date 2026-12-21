@@ -38,14 +38,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The computer case: holds the hardware components, powers the machine, runs the WASM
@@ -66,8 +62,6 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
     /** Second peripheral bay: storage, a radio card, or an internet card. */
     public static final int SLOT_PERIPHERAL_2 = 8;
 
-    /** Maximum runtime of one program before it is interrupted. */
-    public static final int MAX_PROGRAM_MILLIS = 10_000;
     /** How many trailing terminal lines are sent to open terminals. */
     public static final int MAX_SYNC_LINES = 120;
     /** Bounded worker pool shared by all computer cases. */
@@ -89,12 +83,6 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
             },
             new ThreadPoolExecutor.AbortPolicy());
 
-    private static final ScheduledExecutorService TIMEOUT_SCHEDULER = Executors.newSingleThreadScheduledExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "wasm-computer-timeout");
-        thread.setDaemon(true);
-        return thread;
-    });
-
     private final NonNullList<ItemStack> items = NonNullList.withSize(SLOT_COUNT, ItemStack.EMPTY);
     private final Map<Integer, MountedDrive> drivesBySlot = new LinkedHashMap<>();
     private RadioDevice radioDevice;
@@ -102,7 +90,6 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
     private final ComputerFilesystem filesystem = new ComputerFilesystem();
     private final TerminalBuffer terminal = new TerminalBuffer();
     private final Set<ServerPlayer> viewers = new HashSet<>();
-    private final AtomicBoolean timedOut = new AtomicBoolean(false);
 
     private boolean powered;
     private volatile boolean busy;
@@ -111,8 +98,8 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
     private boolean drivesPendingLoad;
     private int syncCooldown;
     private RunGuard activeGuard;
+    private ExecutionSession session;
     private Future<?> runningTask;
-    private ScheduledFuture<?> timeoutHandle;
 
     public ComputerCaseBlockEntity(BlockPos pos, BlockState state) {
         super(WasmComputersMod.COMPUTER_CASE_BE.get(), pos, state);
@@ -455,6 +442,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
             return;
         }
         powered = true;
+        ensureSession();
         startBoot();
         setChanged();
         pendingSync = true;
@@ -466,6 +454,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         powered = false;
         runGeneration++;
         cancelTask();
+        closeSession();
         releasePeripherals();
         if (flushDirtyDrives() || wasPowered) {
             setChanged();
@@ -482,12 +471,49 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         }
         runGeneration++;
         cancelTask();
+        closeSession();
+        ensureSession();
         flushDirtyDrives();
         terminal.clear();
         startBoot();
         setChanged();
         pendingSync = true;
         syncToViewers();
+    }
+
+    private ExecutionSession ensureSession() {
+        if (session == null) {
+            session = new ExecutionSession(AbiV2.CPU_SPIN_LIMIT_MS, this::schedulePowerRequest);
+        }
+        return session;
+    }
+
+    private void closeSession() {
+        if (session != null) {
+            session.close();
+            session = null;
+        }
+    }
+
+    /**
+     * Handles {@code sys_power} from a guest. The request runs on the server thread because
+     * powering off/rebooting cancels the current run and mutates the block entity.
+     */
+    private void schedulePowerRequest(int command) {
+        if (command != AbiV2.POWER_SHUTDOWN && command != AbiV2.POWER_REBOOT) {
+            return;
+        }
+        MinecraftServer server = level != null ? level.getServer() : null;
+        if (server == null) {
+            return;
+        }
+        server.execute(() -> {
+            if (command == AbiV2.POWER_SHUTDOWN) {
+                powerOff();
+            } else if (command == AbiV2.POWER_REBOOT) {
+                reboot();
+            }
+        });
     }
 
     private void startBoot() {
@@ -678,10 +704,6 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
     // ------------------------------------------------------------------
 
     private void cancelTask() {
-        if (timeoutHandle != null) {
-            timeoutHandle.cancel(false);
-            timeoutHandle = null;
-        }
         RunGuard guard = activeGuard;
         activeGuard = null;
         if (guard != null) {
@@ -700,7 +722,6 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         int generation = ++runGeneration;
         RunGuard guard = new RunGuard(generation, () -> runGeneration);
         activeGuard = guard;
-        timedOut.set(false);
         busy = true;
         pendingSync = true;
 
@@ -716,6 +737,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         ComputerRuntime.ExecutionLimits limits =
                 ComputerRuntime.ExecutionLimits.pages(hardware().ramPages());
         final List<PeripheralDevice> peripherals = guestPeripherals();
+        final ExecutionSession launchSession = ensureSession();
         Future<?> future;
         try {
             future = PROGRAM_EXECUTOR.submit(() -> {
@@ -726,14 +748,13 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
                             terminal.write(text);
                             pendingSync = true;
                         }
-                    }, limits, guard, peripherals);
+                    }, limits, guard, peripherals, launchSession);
                 } catch (Throwable t) {
                     result = ComputerRuntime.RunResult.failure(
                             t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
                 }
                 final ComputerRuntime.RunResult finalResult = result;
-                boolean wasTimedOut = timedOut.get();
-                server.execute(() -> finishProgram(generation, name, finalResult, wasTimedOut, guard));
+                server.execute(() -> finishProgram(generation, name, finalResult, guard));
             });
         } catch (RejectedExecutionException e) {
             activeGuard = null;
@@ -744,23 +765,12 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         }
 
         runningTask = future;
-        timeoutHandle = TIMEOUT_SCHEDULER.schedule(() -> {
-            if (!future.isDone()) {
-                timedOut.set(true);
-                guard.cancel();
-                future.cancel(true);
-            }
-        }, MAX_PROGRAM_MILLIS, TimeUnit.MILLISECONDS);
     }
 
     private void finishProgram(int generation, String name, ComputerRuntime.RunResult result,
-                               boolean wasTimedOut, RunGuard guard) {
+                               RunGuard guard) {
         if (generation != runGeneration) {
             return;
-        }
-        if (timeoutHandle != null) {
-            timeoutHandle.cancel(false);
-            timeoutHandle = null;
         }
         runningTask = null;
         if (activeGuard == guard) {
@@ -770,7 +780,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         flushDirtyDrives();
         if (powered) {
             terminal.ensureNewline();
-            if (wasTimedOut || result.interrupted()) {
+            if (result.timedOut() || result.interrupted()) {
                 terminal.println(ModLang.tr("terminal.wasmtest.error.timeout", name));
             } else if (!result.ok()) {
                 String error = result.error() == null
@@ -820,6 +830,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         flushDirtyDrives();
         runGeneration++;
         cancelTask();
+        closeSession();
         releasePeripherals();
         DriveStorage.releaseOwner(this);
         viewers.clear();

@@ -1,6 +1,5 @@
 package com.example.wasmtest.computer;
 
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -9,10 +8,9 @@ import java.util.Map;
  *
  * <p>Descriptors are small integers resolved against absolute paths inside the shared
  * {@link ComputerFilesystem}, so later working-directory changes never move an open file.
- * Reads and writes go straight through the filesystem (files are at most
- * {@link VirtualFileSystem#MAX_FILE_SIZE} bytes, so read-modify-write is cheap) and are
- * therefore visible immediately, without buffered data being lost on cancellation.
- * {@link #closeAll()} is called when the outermost run finishes or is cancelled.</p>
+ * Reads and writes go through the filesystem's range I/O, so a read or write only touches
+ * the requested byte range instead of copying the whole file. {@link #closeAll()} is called
+ * when the outermost run finishes or is cancelled.</p>
  */
 public final class FdTable {
     /** {@code fs_open} flag: open for reading. */
@@ -26,6 +24,8 @@ public final class FdTable {
     /** {@code fs_open} flag: every write goes to end-of-file. */
     public static final int OPEN_APPEND = 16;
 
+    private static final int VALID_FLAGS = OPEN_READ | OPEN_WRITE | OPEN_CREATE | OPEN_TRUNC | OPEN_APPEND;
+
     /** {@code fs_seek} whence: absolute position. */
     public static final int SEEK_SET = 0;
     /** {@code fs_seek} whence: relative to the current position. */
@@ -34,6 +34,34 @@ public final class FdTable {
     public static final int SEEK_END = 2;
 
     public static final int MAX_FDS = 64;
+
+    /** Result of opening a path: a descriptor or a typed error. */
+    public record OpenResult(int fd, FsError error) {
+        public boolean ok() {
+            return error == null;
+        }
+    }
+
+    /** Result of a read: bytes read or a typed error. */
+    public record ReadResult(byte[] data, FsError error) {
+        public boolean ok() {
+            return error == null;
+        }
+    }
+
+    /** Result of a write: bytes written or a typed error. */
+    public record WriteResult(int written, FsError error) {
+        public boolean ok() {
+            return error == null;
+        }
+    }
+
+    /** Result of a seek: new absolute position or a typed error. */
+    public record SeekResult(long position, FsError error) {
+        public boolean ok() {
+            return error == null;
+        }
+    }
 
     private static final class Entry {
         final String absolutePath;
@@ -62,47 +90,66 @@ public final class FdTable {
     /**
      * Opens a path (absolute or relative to the current working directory).
      *
-     * @return a descriptor {@code >= 0}, or {@code -1} on error (missing file without
-     *         {@code CREATE}, directory, read-only location, table closed/full, bad flags).
+     * @return a descriptor {@code >= 0}, or {@code -1} on error
      */
     public synchronized int open(String path, int flags) {
-        if (closed || path == null || path.isEmpty()) {
-            return -1;
+        OpenResult result = openResult(path, flags);
+        return result.ok() ? result.fd() : -1;
+    }
+
+    /** Typed variant of {@link #open(String, int)}. */
+    public synchronized OpenResult openResult(String path, int flags) {
+        if (closed) {
+            return new OpenResult(-1, FsError.of(AbiV2.EBADF, "Bad file descriptor"));
+        }
+        if (path == null || path.isEmpty()) {
+            return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Invalid path"));
+        }
+        if ((flags & ~VALID_FLAGS) != 0) {
+            return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Invalid open flags"));
         }
         boolean readable = (flags & OPEN_READ) != 0;
         boolean writable = (flags & OPEN_WRITE) != 0;
         if (!readable && !writable) {
-            return -1;
+            return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Invalid open flags"));
         }
         String absolute = filesystem.resolve(path);
         if (filesystem.isDirectory(absolute)) {
-            return -1;
+            return new OpenResult(-1, FsError.of(AbiV2.EISDIR, "Is a directory"));
         }
         boolean exists = filesystem.isFile(absolute);
         if (!exists) {
-            if ((flags & OPEN_CREATE) == 0 || !writable || !filesystem.isWritable(absolute)) {
-                return -1;
+            if ((flags & OPEN_CREATE) == 0) {
+                return new OpenResult(-1, FsError.of(AbiV2.ENOENT, "No such file or directory"));
             }
-            if (filesystem.writeFile(absolute, new byte[0]) != null) {
-                return -1;
+            if (!writable) {
+                return new OpenResult(-1, FsError.of(AbiV2.EINVAL, "Create requires write access"));
             }
-            exists = true;
+            if (!filesystem.isWritable(absolute)) {
+                return new OpenResult(-1, FsError.of(AbiV2.EROFS, "Read-only file system"));
+            }
+            FsError createError = filesystem.writeFileResult(absolute, new byte[0]);
+            if (createError != null) {
+                return new OpenResult(-1, createError);
+            }
         }
         if (writable && !filesystem.isWritable(absolute)) {
-            return -1;
+            return new OpenResult(-1, FsError.of(AbiV2.EROFS, "Read-only file system"));
         }
-        if ((flags & OPEN_TRUNC) != 0 && writable
-                && filesystem.writeFile(absolute, new byte[0]) != null) {
-            return -1;
+        if ((flags & OPEN_TRUNC) != 0 && writable) {
+            FsError truncError = filesystem.writeFileResult(absolute, new byte[0]);
+            if (truncError != null) {
+                return new OpenResult(-1, truncError);
+            }
         }
         int fd = allocate();
         if (fd < 0) {
-            return -1;
+            return new OpenResult(-1, FsError.of(AbiV2.ENOSPC, "Too many open files"));
         }
         boolean append = (flags & OPEN_APPEND) != 0;
         long position = append || (flags & OPEN_TRUNC) != 0 ? filesystem.size(absolute) : 0L;
         entries.put(fd, new Entry(absolute, readable, writable, append, position));
-        return fd;
+        return new OpenResult(fd, null);
     }
 
     private int allocate() {
@@ -120,21 +167,32 @@ public final class FdTable {
      * @return the bytes read (empty at end-of-file), or {@code null} on error.
      */
     public synchronized byte[] read(int fd, int length) {
+        ReadResult result = readResult(fd, length);
+        return result.ok() ? result.data() : null;
+    }
+
+    /** Typed variant of {@link #read(int, int)}. */
+    public synchronized ReadResult readResult(int fd, int length) {
         Entry entry = entries.get(fd);
-        if (entry == null || !entry.readable || length < 0) {
-            return null;
+        if (entry == null) {
+            return new ReadResult(new byte[0], FsError.of(AbiV2.EBADF, "Bad file descriptor"));
         }
-        byte[] data = filesystem.readFile(entry.absolutePath);
-        if (data == null) {
-            return null;
+        if (!entry.readable) {
+            return new ReadResult(new byte[0], FsError.of(AbiV2.EBADF, "File not open for reading"));
         }
-        if (entry.position >= data.length) {
-            return new byte[0];
+        if (length < 0) {
+            return new ReadResult(new byte[0], FsError.of(AbiV2.EINVAL, "Invalid length"));
         }
-        int end = (int) Math.min(data.length, entry.position + length);
-        byte[] result = Arrays.copyOfRange(data, (int) entry.position, end);
-        entry.position = end;
-        return result;
+        if (length == 0) {
+            return new ReadResult(new byte[0], null);
+        }
+        ComputerFilesystem.RangeRead range =
+                filesystem.readRange(entry.absolutePath, entry.position, length);
+        if (range.error() != null) {
+            return new ReadResult(new byte[0], range.error());
+        }
+        entry.position += range.data().length;
+        return new ReadResult(range.data(), null);
     }
 
     /**
@@ -144,60 +202,92 @@ public final class FdTable {
      * @return the number of bytes written, or {@code -1} on error.
      */
     public synchronized int write(int fd, byte[] data) {
+        WriteResult result = writeResult(fd, data);
+        return result.ok() ? result.written() : -1;
+    }
+
+    /** Typed variant of {@link #write(int, byte[])}. */
+    public synchronized WriteResult writeResult(int fd, byte[] data) {
         Entry entry = entries.get(fd);
-        if (entry == null || !entry.writable) {
-            return -1;
+        if (entry == null) {
+            return new WriteResult(0, FsError.of(AbiV2.EBADF, "Bad file descriptor"));
+        }
+        if (!entry.writable) {
+            return new WriteResult(0, FsError.of(AbiV2.EBADF, "File not open for writing"));
         }
         byte[] payload = data == null ? new byte[0] : data;
-        byte[] current = filesystem.readFile(entry.absolutePath);
-        if (current == null) {
-            current = new byte[0];
+        if (payload.length == 0) {
+            return new WriteResult(0, null);
         }
-        long position = entry.append ? current.length : entry.position;
-        long newLength = Math.max((long) current.length, position + payload.length);
-        if (newLength > VirtualFileSystem.MAX_FILE_SIZE) {
-            return -1;
+        long position = entry.append ? Math.max(0, filesystem.size(entry.absolutePath)) : entry.position;
+        long end = position + payload.length;
+        if (end > VirtualFileSystem.MAX_FILE_SIZE) {
+            return new WriteResult(0, FsError.of(AbiV2.EFBIG,
+                    "File too large (max " + VirtualFileSystem.MAX_FILE_SIZE + " bytes)"));
         }
-        byte[] combined = new byte[(int) newLength];
-        System.arraycopy(current, 0, combined, 0, current.length);
-        System.arraycopy(payload, 0, combined, (int) position, payload.length);
-        if (filesystem.writeFile(entry.absolutePath, combined) != null) {
-            return -1;
+        FsError error = filesystem.writeRange(entry.absolutePath, position, payload);
+        if (error != null && error.code() == AbiV2.ENOENT) {
+            // Preserve legacy behaviour for descriptors whose backing file disappeared:
+            // recreate a sparse file with the new range.
+            byte[] created = new byte[(int) end];
+            System.arraycopy(payload, 0, created, (int) position, payload.length);
+            error = filesystem.writeFileResult(entry.absolutePath, created);
         }
-        entry.position = position + payload.length;
-        return payload.length;
+        if (error != null) {
+            return new WriteResult(0, error);
+        }
+        entry.position = end;
+        return new WriteResult(payload.length, null);
     }
 
     /**
      * Moves the file position.
      *
-     * @return the new absolute position, or {@code -1} on error (bad fd/whence/negative result).
+     * @return the new absolute position, or {@code -1} on error.
      */
     public synchronized long seek(int fd, long offset, int whence) {
+        SeekResult result = seekResult(fd, offset, whence);
+        return result.ok() ? result.position() : -1L;
+    }
+
+    /** Typed variant of {@link #seek(int, long, int)}. */
+    public synchronized SeekResult seekResult(int fd, long offset, int whence) {
         Entry entry = entries.get(fd);
         if (entry == null) {
-            return -1;
+            return new SeekResult(-1L, FsError.of(AbiV2.EBADF, "Bad file descriptor"));
         }
         long base = switch (whence) {
             case SEEK_SET -> 0L;
             case SEEK_CUR -> entry.position;
             case SEEK_END -> filesystem.size(entry.absolutePath);
-            default -> -1L;
+            default -> Long.MIN_VALUE;
         };
-        if (base < 0) {
-            return -1;
+        if (base == Long.MIN_VALUE) {
+            return new SeekResult(-1L, FsError.of(AbiV2.EINVAL, "Invalid seek whence"));
+        }
+        if ((offset > 0 && base > Long.MAX_VALUE - offset)
+                || (offset < 0 && base < Long.MIN_VALUE - offset)) {
+            return new SeekResult(-1L, FsError.of(AbiV2.EFBIG, "Seek offset out of range"));
         }
         long next = base + offset;
         if (next < 0) {
-            return -1;
+            return new SeekResult(-1L, FsError.of(AbiV2.EINVAL, "Negative seek position"));
         }
         entry.position = next;
-        return next;
+        return new SeekResult(next, null);
     }
 
     /** Closes one descriptor. @return {@code true} when the descriptor existed. */
     public synchronized boolean close(int fd) {
-        return entries.remove(fd) != null;
+        return closeResult(fd) == null;
+    }
+
+    /** Typed variant of {@link #close(int)}: {@code null} on success or {@code EBADF}. */
+    public synchronized FsError closeResult(int fd) {
+        if (entries.remove(fd) == null) {
+            return FsError.of(AbiV2.EBADF, "Bad file descriptor");
+        }
+        return null;
     }
 
     /** Closes every descriptor; called when the outermost run ends or is cancelled. */
