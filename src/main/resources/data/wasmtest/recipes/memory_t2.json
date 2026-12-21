@@ -1,13 +1,13 @@
 {
   "type": "minecraft:crafting_shaped",
   "pattern": [
-    " G ",
+    " N ",
     "LWL",
     " K "
   ],
   "key": {
-    "G": {
-      "item": "wasmtest:gold_plate"
+    "N": {
+      "item": "minecraft:gold_nugget"
     },
     "L": {
       "item": "minecraft:lapis_lazuli"

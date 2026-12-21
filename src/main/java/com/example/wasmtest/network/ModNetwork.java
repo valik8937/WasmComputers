@@ -4,6 +4,7 @@ import com.example.wasmtest.WasmComputersMod;
 import com.example.wasmtest.client.ClientPacketHandlers;
 import com.example.wasmtest.computer.ComputerCaseBlockEntity;
 import com.example.wasmtest.computer.EditorLimits;
+import com.example.wasmtest.computer.FlashDriveMenu;
 import com.example.wasmtest.computer.TerminalMenu;
 import com.example.wasmtest.computer.VirtualFileSystem;
 import com.example.wasmtest.i18n.ModLang;
@@ -25,13 +26,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /**
- * Forge {@link SimpleChannel} definition with all packets used by the terminal and editor.
- * Incoming terminal and editor packets are checked against the open menu's container id
- * and {@code stillValid} distance, and are rate limited per player. Editor payloads are
- * transferred in bounded UTF-8 chunks with expiring transfer ids.
+ * Forge {@link SimpleChannel} definition with all packets used by the terminal, editor and
+ * flash-drive file manager. Incoming packets are checked against the open menu's container
+ * id and {@code stillValid}, and are rate limited per player. Editor and upload payloads
+ * are transferred in bounded chunks with expiring transfer ids.
  */
 public final class ModNetwork {
-    private static final String PROTOCOL_VERSION = "4";
+    private static final String PROTOCOL_VERSION = "5";
 
     public static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(WasmComputersMod.MODID, "main"),
@@ -40,11 +41,15 @@ public final class ModNetwork {
             PROTOCOL_VERSION::equals);
 
     private static final TransferTracker SAVE_TRANSFERS = new TransferTracker(64, 4);
+    private static final TransferTracker FLASH_UPLOADS =
+            new TransferTracker(16, 2, VirtualFileSystem.FLASH_CAPACITY);
     private static final Map<UUID, PlayerLimits> PLAYER_LIMITS = new ConcurrentHashMap<>();
 
     private static final class PlayerLimits {
         final RateLimiter input = new RateLimiter(20, 10.0D);
         final RateLimiter editor = new RateLimiter(128, 256.0D);
+        final RateLimiter flashAction = new RateLimiter(40, 20.0D);
+        final RateLimiter flashUpload = new RateLimiter(512, 1024.0D);
     }
 
     private static int nextMessageId = 0;
@@ -68,6 +73,15 @@ public final class ModNetwork {
         CHANNEL.registerMessage(nextMessageId++, OpenEditorPacket.class,
                 OpenEditorPacket::encode, OpenEditorPacket::decode, ModNetwork::handleOpenEditor,
                 Optional.of(NetworkDirection.PLAY_TO_CLIENT));
+        CHANNEL.registerMessage(nextMessageId++, FlashDriveActionPacket.class,
+                FlashDriveActionPacket::encode, FlashDriveActionPacket::decode, ModNetwork::handleFlashAction,
+                Optional.of(NetworkDirection.PLAY_TO_SERVER));
+        CHANNEL.registerMessage(nextMessageId++, FlashDriveUploadPacket.class,
+                FlashDriveUploadPacket::encode, FlashDriveUploadPacket::decode, ModNetwork::handleFlashUpload,
+                Optional.of(NetworkDirection.PLAY_TO_SERVER));
+        CHANNEL.registerMessage(nextMessageId++, FlashDriveSyncPacket.class,
+                FlashDriveSyncPacket::encode, FlashDriveSyncPacket::decode, ModNetwork::handleFlashSync,
+                Optional.of(NetworkDirection.PLAY_TO_CLIENT));
     }
 
     public static void sendToPlayer(ServerPlayer player, Object message) {
@@ -78,13 +92,19 @@ public final class ModNetwork {
         CHANNEL.sendToServer(message);
     }
 
-    /** Drops pending editor transfers and rate limits when a player closes the terminal. */
+    /** Drops pending editor transfers and rate limits when a player closes a menu. */
     public static void clearPlayerState(ServerPlayer player) {
         if (player == null) {
             return;
         }
         SAVE_TRANSFERS.clearOwner(player.getUUID());
+        FLASH_UPLOADS.clearOwner(player.getUUID());
         PLAYER_LIMITS.remove(player.getUUID());
+    }
+
+    /** Drops pending flash-drive uploads and rate limits when the file manager closes. */
+    public static void clearFlashPlayerState(ServerPlayer player) {
+        clearPlayerState(player);
     }
 
     private static PlayerLimits limitsFor(ServerPlayer player) {
@@ -109,6 +129,19 @@ public final class ModNetwork {
             return null;
         }
         return computer;
+    }
+
+    private static FlashDriveMenu validateFlashMenu(ServerPlayer sender, int containerId) {
+        if (sender == null || sender.hasDisconnected() || sender.isRemoved()) {
+            return null;
+        }
+        if (!(sender.containerMenu instanceof FlashDriveMenu menu)
+                || menu.containerId != containerId
+                || !menu.stillValid(sender)
+                || !menu.isReady()) {
+            return null;
+        }
+        return menu;
     }
 
     private static void handleInput(TerminalInputPacket message, Supplier<NetworkEvent.Context> contextSupplier) {
@@ -179,6 +212,53 @@ public final class ModNetwork {
         context.setPacketHandled(true);
     }
 
+    private static void handleFlashAction(FlashDriveActionPacket message, Supplier<NetworkEvent.Context> contextSupplier) {
+        NetworkEvent.Context context = contextSupplier.get();
+        ServerPlayer sender = context.getSender();
+        context.enqueueWork(() -> {
+            FlashDriveMenu menu = validateFlashMenu(sender, message.containerId());
+            if (menu == null) {
+                return;
+            }
+            if (!limitsFor(sender).flashAction.tryAcquire()) {
+                return;
+            }
+            menu.handleAction(sender, message);
+        });
+        context.setPacketHandled(true);
+    }
+
+    private static void handleFlashUpload(FlashDriveUploadPacket message, Supplier<NetworkEvent.Context> contextSupplier) {
+        NetworkEvent.Context context = contextSupplier.get();
+        ServerPlayer sender = context.getSender();
+        context.enqueueWork(() -> {
+            FlashDriveMenu menu = validateFlashMenu(sender, message.containerId());
+            if (menu == null) {
+                return;
+            }
+            if (!limitsFor(sender).flashUpload.tryAcquire()) {
+                return;
+            }
+            String path = message.path() == null ? "" : message.path();
+            String label = (message.overwrite() ? "1|" : "0|") + path;
+            TransferTracker.Result result;
+            try {
+                result = FLASH_UPLOADS.accept(sender.getUUID(), message.containerId(), message.transferId(),
+                        label, message.chunkIndex(), message.chunkCount(), message.totalBytes(), message.chunk(),
+                        System.currentTimeMillis());
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                menu.sendError(sender, message.transferId(), ModLang.tr("network.wasmtest.transfer_invalid"));
+                return;
+            }
+            if (!result.complete()) {
+                return;
+            }
+            menu.handleUpload(sender, message.transferId(), path, message.overwrite(),
+                    result.assembler().assemble());
+        });
+        context.setPacketHandled(true);
+    }
+
     private static boolean validateSenderMenuOnly(ServerPlayer sender, int containerId) {
         return sender != null && !sender.hasDisconnected() && !sender.isRemoved()
                 && sender.containerMenu instanceof TerminalMenu menu
@@ -191,6 +271,16 @@ public final class ModNetwork {
         context.enqueueWork(() -> {
             if (FMLEnvironment.dist == Dist.CLIENT) {
                 ClientPacketHandlers.handleSync(message);
+            }
+        });
+        context.setPacketHandled(true);
+    }
+
+    private static void handleFlashSync(FlashDriveSyncPacket message, Supplier<NetworkEvent.Context> contextSupplier) {
+        NetworkEvent.Context context = contextSupplier.get();
+        context.enqueueWork(() -> {
+            if (FMLEnvironment.dist == Dist.CLIENT) {
+                ClientPacketHandlers.handleFlashSync(message);
             }
         });
         context.setPacketHandled(true);

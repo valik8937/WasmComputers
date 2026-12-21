@@ -19,11 +19,19 @@ public final class ChunkedTransfer {
 
     /** Splits a byte payload into chunks of at most {@link EditorLimits#CHUNK_BYTES}. */
     public static List<byte[]> split(byte[] payload) {
+        return split(payload, EditorLimits.MAX_BYTES);
+    }
+
+    /** Splits a byte payload into chunks, enforcing a custom maximum payload size. */
+    public static List<byte[]> split(byte[] payload, int maxBytes) {
         byte[] data = payload == null ? new byte[0] : payload;
-        if (data.length > EditorLimits.MAX_BYTES) {
-            throw new IllegalArgumentException("Editor payload exceeds " + EditorLimits.MAX_BYTES + " bytes");
+        if (maxBytes <= 0 || data.length > maxBytes) {
+            throw new IllegalArgumentException("Transfer payload exceeds " + maxBytes + " bytes");
         }
         int chunkCount = Math.max(1, (data.length + EditorLimits.CHUNK_BYTES - 1) / EditorLimits.CHUNK_BYTES);
+        if (chunkCount > maxChunks(maxBytes)) {
+            throw new IllegalArgumentException("Transfer payload exceeds " + maxBytes + " bytes");
+        }
         List<byte[]> chunks = new ArrayList<>(chunkCount);
         for (int index = 0; index < chunkCount; index++) {
             int start = index * EditorLimits.CHUNK_BYTES;
@@ -31,6 +39,10 @@ public final class ChunkedTransfer {
             chunks.add(Arrays.copyOfRange(data, start, end));
         }
         return chunks;
+    }
+
+    private static int maxChunks(int maxBytes) {
+        return Math.max(1, (maxBytes + EditorLimits.CHUNK_BYTES - 1) / EditorLimits.CHUNK_BYTES);
     }
 
     /**
@@ -47,7 +59,11 @@ public final class ChunkedTransfer {
         private int receivedBytes;
 
         public Assembler(String label, int chunkCount, int totalBytes, long expiresAtMillis) {
-            validateHeader(chunkCount, totalBytes);
+            this(label, chunkCount, totalBytes, expiresAtMillis, EditorLimits.MAX_BYTES);
+        }
+
+        public Assembler(String label, int chunkCount, int totalBytes, long expiresAtMillis, int maxBytes) {
+            validateHeader(chunkCount, totalBytes, maxBytes);
             this.label = label == null ? "" : label;
             this.chunkCount = chunkCount;
             this.totalBytes = totalBytes;
@@ -80,13 +96,17 @@ public final class ChunkedTransfer {
         }
 
         public static void validateHeader(int chunkCount, int totalBytes) {
-            if (totalBytes < 0 || totalBytes > EditorLimits.MAX_BYTES) {
-                throw new IllegalArgumentException("Invalid editor transfer size " + totalBytes);
+            validateHeader(chunkCount, totalBytes, EditorLimits.MAX_BYTES);
+        }
+
+        public static void validateHeader(int chunkCount, int totalBytes, int maxBytes) {
+            if (maxBytes <= 0 || totalBytes < 0 || totalBytes > maxBytes) {
+                throw new IllegalArgumentException("Invalid transfer size " + totalBytes);
             }
             int expectedChunks = Math.max(1,
                     (totalBytes + EditorLimits.CHUNK_BYTES - 1) / EditorLimits.CHUNK_BYTES);
-            if (chunkCount != expectedChunks || chunkCount < 1 || chunkCount > EditorLimits.MAX_CHUNKS) {
-                throw new IllegalArgumentException("Invalid editor chunk count " + chunkCount);
+            if (chunkCount != expectedChunks || chunkCount < 1 || chunkCount > maxChunks(maxBytes)) {
+                throw new IllegalArgumentException("Invalid transfer chunk count " + chunkCount);
             }
         }
 

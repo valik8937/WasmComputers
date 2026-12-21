@@ -19,6 +19,7 @@ public final class ClientSetup {
         event.enqueueWork(() -> {
             MenuScreens.register(WasmComputersMod.COMPUTER_CASE_MENU.get(), ComputerCaseScreen::new);
             MenuScreens.register(WasmComputersMod.TERMINAL_MENU.get(), TerminalScreen::new);
+            MenuScreens.register(WasmComputersMod.FLASH_DRIVE_MENU.get(), FlashDriveScreen::new);
         });
     }
 }

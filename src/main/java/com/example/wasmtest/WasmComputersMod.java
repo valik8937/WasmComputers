@@ -5,6 +5,7 @@ import com.example.wasmtest.component.ComponentType;
 import com.example.wasmtest.computer.ComputerCaseBlock;
 import com.example.wasmtest.computer.ComputerCaseBlockEntity;
 import com.example.wasmtest.computer.ComputerCaseMenu;
+import com.example.wasmtest.computer.FlashDriveMenu;
 import com.example.wasmtest.computer.MonitorBlock;
 import com.example.wasmtest.computer.TerminalMenu;
 import com.example.wasmtest.item.MaterialItem;
@@ -67,7 +68,6 @@ public class WasmComputersMod {
     public static final RegistryObject<Item> SILICON_WAFER = ITEMS.register("silicon_wafer", () -> new MaterialItem("silicon_wafer", new Item.Properties()));
     public static final RegistryObject<Item> HARDWARE_PARTS = ITEMS.register("hardware_parts", () -> new MaterialItem("hardware_parts", new Item.Properties()));
     public static final RegistryObject<Item> GOLD_FOIL = ITEMS.register("gold_foil", () -> new MaterialItem("gold_foil", new Item.Properties()));
-    public static final RegistryObject<Item> GOLD_PLATE = ITEMS.register("gold_plate", () -> new MaterialItem("gold_plate", new Item.Properties()));
     public static final RegistryObject<Item> DIAMOND_NUGGET = ITEMS.register("diamond_nugget", () -> new MaterialItem("diamond_nugget", new Item.Properties()));
     public static final RegistryObject<Item> COPPER_WIRE = ITEMS.register("copper_wire", () -> new MaterialItem("copper_wire", new Item.Properties()));
     public static final RegistryObject<Item> RAW_CIRCUIT_BOARD = ITEMS.register("raw_circuit_board", () -> new MaterialItem("raw_circuit_board", new Item.Properties()));
@@ -106,6 +106,11 @@ public class WasmComputersMod {
             () -> IForgeMenuType.create((containerId, inventory, buffer) ->
                     new TerminalMenu(containerId, inventory, buffer.readBlockPos())));
 
+    public static final RegistryObject<MenuType<FlashDriveMenu>> FLASH_DRIVE_MENU = MENUS.register(
+            "flash_drive",
+            () -> IForgeMenuType.create((containerId, inventory, buffer) ->
+                    new FlashDriveMenu(containerId, inventory, buffer.readBoolean())));
+
     // Dedicated creative tab for everything in this mod
     public static final RegistryObject<CreativeModeTab> MAIN_TAB = CREATIVE_TABS.register("main", () -> CreativeModeTab.builder()
             .title(Component.translatable("itemGroup." + MODID))
@@ -126,7 +131,6 @@ public class WasmComputersMod {
                 output.accept(SILICON_WAFER.get());
                 output.accept(HARDWARE_PARTS.get());
                 output.accept(GOLD_FOIL.get());
-                output.accept(GOLD_PLATE.get());
                 output.accept(DIAMOND_NUGGET.get());
                 output.accept(COPPER_WIRE.get());
                 output.accept(RAW_CIRCUIT_BOARD.get());
