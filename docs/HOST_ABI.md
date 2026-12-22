@@ -459,16 +459,69 @@ continuation-байти `(b & 0xC0) == 0x80`); `name_len` містить фак�
   `ComputerRuntimeTest`, `Stage1Test`, `RuntimeSafetyTest`, `PeripheralBusTest`,
   `NetDeviceTest`).
 
-## 9. Зарезервовано на Фазу 2
+## 9. GPU-сітка та сирий ввід (Фаза 2)
 
-Наступні елементи вважаються частиною майбутнього розширення Host ABI і **не реалізовані**
-у Фазі 1:
+### 9.1. Host-примітиви `env.gpu_*`
 
-- `env.gpu_*`: `size`, `set_fg`, `set_bg`, `set_text`, `fill`, `copy`, `set_cursor`;
-- серверний `GpuScreenBuffer` (`W x H` комірок);
-- `TerminalDeltaPacket` із `seq`;
-- сирий ввід у `TerminalScreen` (`key_down`, `char`, `paste`, `scroll`, `resize`,
-  `interrupt`), розділення `Ctrl+C` і `Ctrl+Shift+C`.
+| Імпорт | Сигнатура | Повертає |
+|---|---|---|
+| `gpu_size` | `() -> i32` | `width` у молодших 16 бітах, `height` у старших 16 бітах |
+| `gpu_set_fg` | `(color: i32) -> i32` | `0` |
+| `gpu_set_bg` | `(color: i32) -> i32` | `0` |
+| `gpu_set_text` | `(x: i32, y: i32, ptr: i32, len: i32) -> i32` | кількість записаних кодпойнтів (комірок) або errno |
+| `gpu_fill` | `(x: i32, y: i32, w: i32, h: i32, ch: i32) -> i32` | `0` або errno |
+| `gpu_copy` | `(x: i32, y: i32, w: i32, h: i32, tx: i32, ty: i32) -> i32` | `0` або errno |
+| `gpu_set_cursor` | `(x: i32, y: i32, visible: i32) -> i32` | `0` або errno |
 
-Назви `env.gpu_*` зарезервовані; їхні точні сигнатури будуть зафіксовані окремим
-розділом у Фазі 2 без зміни вже реалізованих v1 та розширених імпортів.
+- Сервер зберігає `W x H` комірок: `codepoint`, `foreground` (ARGB), `background` (ARGB),
+  плюс `cursorX`, `cursorY`, `cursorVisible`.
+- Типові розміри: `80 x 25`; мінімум `20 x 5`, максимум `160 x 60`. Розмір може
+  змінювати клієнт подією `EV_RESIZE` (сервер клампить і зберігає вміст, що накладається).
+- Кольори — `0xAARRGGBB`. Початкові: `fg = 0xFFE0E0E0`, `bg = 0xFF0A0F13`.
+- `gpu_set_fg` / `gpu_set_bg` задають поточні кольори для наступних `gpu_set_text` і
+  `gpu_fill`.
+- `gpu_set_text` пише UTF-8 кодпойнти по одному в комірку, починаючи з `(x, y)`, у межах
+  одного рядка (без переносу; обрізається справа/знизу), встановлює поточні `fg`/`bg` і
+  повертає кількість записаних комірок. `x`/`y` поза екраном → `EINVAL`; невалідний
+  діапазон guest-пам’яті → `EFAULT`; невалідний UTF-8 → `EINVAL`; `len` більше
+  `MAX_TEXT_BYTES = 65536` → `EINVAL`.
+- `gpu_fill` заливає перетин прямокутника з екраном символом `ch` (`0` трактується як
+  пробіл) поточними кольорами. Від’ємні `w`/`h` або невалідний кодпойнт → `EINVAL`.
+- `gpu_copy` копіює `w x h` комірок (символ + обидва кольори) з `(x, y)` у `(tx, ty)`;
+  перекриття безпечне (джерело знімається першим), області поза екраном обрізаються.
+  `w > width`, `h > height`, `w < 0` або `h < 0` → `EINVAL`.
+- `gpu_set_cursor` встановлює позицію й видимість; `x`/`y` поза екраном → `EINVAL`.
+- Будь-яка успішна зміна екрана через `gpu_*` позначає екран як program-owned: legacy
+  текстовий місток (нижче) перестає його перемальовувати до наступного запуску/reboot.
+
+### 9.2. Мережа та клієнт
+
+- **`TerminalDeltaPacket`** (S2C): `pos`, `seq: long`, `full: boolean`, `powered`, `busy`,
+  `usedBytes`, `capacityBytes`, `cwd`, `width`, `height`, `cursorX`, `cursorY`,
+  `cursorVisible`, список комірок `{index, codepoint, foreground, background}`.
+  - `full = true` — повний знімок `W x H` (відкриття меню, реконект, розсинхрон
+    `seq`, зміна розмірів).
+  - `full = false` — лише змінені комірки, `seq` строго `попередній + 1`.
+  - Клієнт при розриві `seq` не застосовує дельту, а надсилає
+    `TerminalResyncRequestPacket` і чекає повний знімок.
+- **`TerminalRawInputPacket`** (C2S): `type` збігається з `ev_pull`:
+  `EV_KEY_DOWN (1)` (`keyCode`, `scancode`, `modifiers`), `EV_CHAR (2)` (`codepoint`),
+  `EV_PASTE (3)` (`text`), `EV_SCROLL (4)` (`delta`), `EV_RESIZE (5)` (`width`,
+  `height`), `EV_INTERRUPT (6)`.
+  - Кожна подія також кладеться в `ExecutionSession` event queue для `ev_pull`.
+  - Поки активний legacy v1 shell, сервер додатково веде line editor (курсор, історія,
+    Enter) і малює запрошення в сітці комірок.
+- **`TerminalScreen`** (клієнт):
+  - не має локального `input`, клієнтського prompt чи евристичного фарбування;
+  - лише рендерить комірки `state.width() x state.height()` і курсор;
+  - відправляє сирі події `key_down`, `char`, `paste`, `scroll`, `resize`, `interrupt`;
+  - `Ctrl+C` → `EV_INTERRUPT`; `Ctrl+Shift+C` → копіювання локального виділення;
+  - вхідні дельти/повні знімки не скидають активне виділення мишею (виділення
+    зберігається в координатах комірок і клампиться під час рендеру).
+
+### 9.3. Legacy текстовий місток
+
+Поки guest не викликав `env.gpu_*`, сервер перемальовує вміст старого
+`TerminalBuffer` (плюс prompt legacy line editor-а) у `GpuScreenBuffer` і надсилає його
+клієнту тим самим `TerminalDeltaPacket`. Це зберігає роботу старого `core.wasm` до
+Фази 4, коли Java-`Shell` буде вирізано, а `init.wasm` візьме екран на себе.

@@ -61,7 +61,7 @@
   "gui.wasmtest.terminal.title": "Термінал WASM-OS",
   "gui.wasmtest.terminal.off": "Комп'ютер вимкнено",
   "gui.wasmtest.terminal.off_hint": "Натисніть кнопку живлення в GUI системного блоку",
-  "gui.wasmtest.terminal.footer": "Виділіть мишею + Ctrl+C  |  F4 Редактор  |  PgUp/PgDn  |  Esc",
+  "gui.wasmtest.terminal.footer": "Виділіть мишею + Ctrl+Shift+C  |  Ctrl+C перервати  |  F4 Редактор  |  Esc",
   "gui.wasmtest.terminal.no_storage": "Без накопичувача",
   "gui.wasmtest.terminal.status.running": "ВИКОНУЄТЬСЯ",
   "gui.wasmtest.terminal.status.online": "У МЕРЕЖІ",

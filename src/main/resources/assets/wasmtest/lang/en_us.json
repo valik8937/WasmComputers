@@ -61,7 +61,7 @@
   "gui.wasmtest.terminal.title": "WASM-OS Terminal",
   "gui.wasmtest.terminal.off": "Computer is off",
   "gui.wasmtest.terminal.off_hint": "Use the power button in the Computer Case GUI",
-  "gui.wasmtest.terminal.footer": "Drag select + Ctrl+C copy  |  F4 Editor  |  PgUp/PgDn  |  Esc",
+  "gui.wasmtest.terminal.footer": "Drag select + Ctrl+Shift+C copy  |  Ctrl+C interrupt  |  F4 Editor  |  Esc",
   "gui.wasmtest.terminal.no_storage": "No storage",
   "gui.wasmtest.terminal.status.running": "RUNNING",
   "gui.wasmtest.terminal.status.online": "ONLINE",

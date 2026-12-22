@@ -32,7 +32,7 @@ import java.util.function.Supplier;
  * are transferred in bounded chunks with expiring transfer ids.
  */
 public final class ModNetwork {
-    private static final String PROTOCOL_VERSION = "5";
+    private static final String PROTOCOL_VERSION = "6";
 
     public static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(WasmComputersMod.MODID, "main"),
@@ -46,7 +46,8 @@ public final class ModNetwork {
     private static final Map<UUID, PlayerLimits> PLAYER_LIMITS = new ConcurrentHashMap<>();
 
     private static final class PlayerLimits {
-        final RateLimiter input = new RateLimiter(20, 10.0D);
+        final RateLimiter rawInput = new RateLimiter(256, 200.0D);
+        final RateLimiter resync = new RateLimiter(8, 4.0D);
         final RateLimiter editor = new RateLimiter(128, 256.0D);
         final RateLimiter flashAction = new RateLimiter(40, 20.0D);
         final RateLimiter flashUpload = new RateLimiter(512, 1024.0D);
@@ -58,14 +59,17 @@ public final class ModNetwork {
     }
 
     public static void register() {
-        CHANNEL.registerMessage(nextMessageId++, TerminalInputPacket.class,
-                TerminalInputPacket::encode, TerminalInputPacket::decode, ModNetwork::handleInput,
+        CHANNEL.registerMessage(nextMessageId++, TerminalRawInputPacket.class,
+                TerminalRawInputPacket::encode, TerminalRawInputPacket::decode, ModNetwork::handleRawInput,
+                Optional.of(NetworkDirection.PLAY_TO_SERVER));
+        CHANNEL.registerMessage(nextMessageId++, TerminalResyncRequestPacket.class,
+                TerminalResyncRequestPacket::encode, TerminalResyncRequestPacket::decode, ModNetwork::handleResync,
                 Optional.of(NetworkDirection.PLAY_TO_SERVER));
         CHANNEL.registerMessage(nextMessageId++, TerminalSaveProgramPacket.class,
                 TerminalSaveProgramPacket::encode, TerminalSaveProgramPacket::decode, ModNetwork::handleSaveProgram,
                 Optional.of(NetworkDirection.PLAY_TO_SERVER));
-        CHANNEL.registerMessage(nextMessageId++, TerminalSyncPacket.class,
-                TerminalSyncPacket::encode, TerminalSyncPacket::decode, ModNetwork::handleSync,
+        CHANNEL.registerMessage(nextMessageId++, TerminalDeltaPacket.class,
+                TerminalDeltaPacket::encode, TerminalDeltaPacket::decode, ModNetwork::handleDelta,
                 Optional.of(NetworkDirection.PLAY_TO_CLIENT));
         CHANNEL.registerMessage(nextMessageId++, EditorResultPacket.class,
                 EditorResultPacket::encode, EditorResultPacket::decode, ModNetwork::handleEditorResult,
@@ -144,7 +148,7 @@ public final class ModNetwork {
         return menu;
     }
 
-    private static void handleInput(TerminalInputPacket message, Supplier<NetworkEvent.Context> contextSupplier) {
+    private static void handleRawInput(TerminalRawInputPacket message, Supplier<NetworkEvent.Context> contextSupplier) {
         NetworkEvent.Context context = contextSupplier.get();
         ServerPlayer sender = context.getSender();
         context.enqueueWork(() -> {
@@ -152,10 +156,26 @@ public final class ModNetwork {
             if (computer == null) {
                 return;
             }
-            if (!limitsFor(sender).input.tryAcquire()) {
+            if (!limitsFor(sender).rawInput.tryAcquire()) {
                 return;
             }
-            computer.handleCommand(message.line(), sender);
+            computer.handleRawInput(message, sender);
+        });
+        context.setPacketHandled(true);
+    }
+
+    private static void handleResync(TerminalResyncRequestPacket message, Supplier<NetworkEvent.Context> contextSupplier) {
+        NetworkEvent.Context context = contextSupplier.get();
+        ServerPlayer sender = context.getSender();
+        context.enqueueWork(() -> {
+            ComputerCaseBlockEntity computer = validateTerminalPacket(sender, message.containerId());
+            if (computer == null) {
+                return;
+            }
+            if (!limitsFor(sender).resync.tryAcquire()) {
+                return;
+            }
+            computer.sendFullScreen(sender);
         });
         context.setPacketHandled(true);
     }
@@ -266,11 +286,11 @@ public final class ModNetwork {
                 && menu.stillValid(sender);
     }
 
-    private static void handleSync(TerminalSyncPacket message, Supplier<NetworkEvent.Context> contextSupplier) {
+    private static void handleDelta(TerminalDeltaPacket message, Supplier<NetworkEvent.Context> contextSupplier) {
         NetworkEvent.Context context = contextSupplier.get();
         context.enqueueWork(() -> {
             if (FMLEnvironment.dist == Dist.CLIENT) {
-                ClientPacketHandlers.handleSync(message);
+                ClientPacketHandlers.handleDelta(message);
             }
         });
         context.setPacketHandled(true);

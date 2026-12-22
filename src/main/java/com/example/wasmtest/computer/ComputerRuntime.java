@@ -158,16 +158,18 @@ public final class ComputerRuntime {
         final FdTable fds;
         final List<PeripheralDevice> devices;
         final ExecutionSession session;
+        final GpuScreenBuffer screen;
 
         ExecutionContext(ComputerFilesystem filesystem, ExecutionLimits limits,
                          Consumer<String> sink, List<PeripheralDevice> devices,
-                         ExecutionSession session) {
+                         ExecutionSession session, GpuScreenBuffer screen) {
             this.filesystem = filesystem;
             this.limits = limits;
             this.sink = sink;
             this.fds = new FdTable(filesystem);
             this.devices = devices;
             this.session = session;
+            this.screen = screen;
         }
     }
 
@@ -197,6 +199,17 @@ public final class ComputerRuntime {
     public static RunResult execute(String name, byte[] code, List<String> args, ComputerFilesystem filesystem,
                                     Consumer<String> output, ExecutionLimits limits, RunGuard guard,
                                     List<PeripheralDevice> extraDevices, ExecutionSession session) {
+        return execute(name, code, args, filesystem, output, limits, guard, extraDevices, session, null);
+    }
+
+    /**
+     * Full entry point with an optional long-lived {@link ExecutionSession} and an optional
+     * shared {@link GpuScreenBuffer} that backs the {@code env.gpu_*} primitives.
+     */
+    public static RunResult execute(String name, byte[] code, List<String> args, ComputerFilesystem filesystem,
+                                    Consumer<String> output, ExecutionLimits limits, RunGuard guard,
+                                    List<PeripheralDevice> extraDevices, ExecutionSession session,
+                                    GpuScreenBuffer screen) {
         final RunGuard runGuard = guard == null ? new RunGuard() : guard;
         final ExecutionLimits effectiveLimits = limits == null ? ExecutionLimits.defaults() : limits;
         final Consumer<String> sink = output == null ? text -> {
@@ -219,8 +232,9 @@ public final class ComputerRuntime {
         if (extraDevices != null) {
             devices.addAll(extraDevices);
         }
+        final GpuScreenBuffer actualScreen = screen == null ? new GpuScreenBuffer() : screen;
         ExecutionContext context = new ExecutionContext(filesystem, effectiveLimits, sink,
-                List.copyOf(devices), actualSession);
+                List.copyOf(devices), actualSession, actualScreen);
         try {
             return executeInternal(name, code, args, context, 0, runGuard);
         } finally {
@@ -382,6 +396,7 @@ public final class ComputerRuntime {
         List<ValType> p2 = List.of(ValType.I32, ValType.I32);
         List<ValType> p3 = List.of(ValType.I32, ValType.I32, ValType.I32);
         List<ValType> p4 = List.of(ValType.I32, ValType.I32, ValType.I32, ValType.I32);
+        List<ValType> p5 = List.of(ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32);
         List<ValType> p6 = List.of(ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32);
 
         HostFunction print = host("print", p2, none, (instance, args) -> {
@@ -1334,13 +1349,106 @@ public final class ComputerRuntime {
             });
         });
 
+        // ---- GPU cell-screen primitives ----
+
+        HostFunction gpuSize = host("gpu_size", none, i32, (instance, args) -> {
+            guard.requireActive();
+            return new long[]{context.screen.packedSize()};
+        });
+
+        HostFunction gpuSetFg = host("gpu_set_fg", p1, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                context.screen.setForeground((int) args[0]);
+                context.screen.markProgramOwned();
+                return new long[]{0};
+            });
+        });
+
+        HostFunction gpuSetBg = host("gpu_set_bg", p1, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                context.screen.setBackground((int) args[0]);
+                context.screen.markProgramOwned();
+                return new long[]{0};
+            });
+        });
+
+        HostFunction gpuSetText = host("gpu_set_text", p4, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int x = (int) args[0];
+                int y = (int) args[1];
+                int ptr = (int) args[2];
+                int len = (int) args[3];
+                if (len < 0) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (!rangeValid(instance, ptr, len)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                if (len > GpuScreenBuffer.MAX_TEXT_BYTES) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                String text;
+                try {
+                    text = EditorLimits.decodeStrictUtf8(
+                            len == 0 ? new byte[0] : instance.memory().readBytes(ptr, len));
+                } catch (CharacterCodingException e) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                int written = context.screen.setText(x, y, text);
+                if (written >= 0) {
+                    context.screen.markProgramOwned();
+                }
+                return new long[]{written};
+            });
+        });
+
+        HostFunction gpuFill = host("gpu_fill", p5, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int status = context.screen.fill((int) args[0], (int) args[1],
+                        (int) args[2], (int) args[3], (int) args[4]);
+                if (status == 0) {
+                    context.screen.markProgramOwned();
+                }
+                return new long[]{status};
+            });
+        });
+
+        HostFunction gpuCopy = host("gpu_copy", p6, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int status = context.screen.copy((int) args[0], (int) args[1],
+                        (int) args[2], (int) args[3], (int) args[4], (int) args[5]);
+                if (status == 0) {
+                    context.screen.markProgramOwned();
+                }
+                return new long[]{status};
+            });
+        });
+
+        HostFunction gpuSetCursor = host("gpu_set_cursor", p3, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int status = context.screen.setCursor((int) args[0], (int) args[1],
+                        ((int) args[2]) != 0);
+                if (status == 0) {
+                    context.screen.markProgramOwned();
+                }
+                return new long[]{status};
+            });
+        });
+
         return new ImportFunction[]{print, argc, argv, fsRead, fsWrite, fsCount, fsList,
                 fsOpen, fdRead, fdWrite, fsSeek, fdClose, fsStat, fsReaddir, fsMkdir, fsUnlink,
                 fsRename, clockMs, sleepMs, cwdGet, cwdSet, sysExec, sysCompileWat,
                 devCount, devInfo, devIoctl, devPoll,
                 abiVersion, clockMonoMs, sysPower, evPull, argvEx, fsOpenEx, fdReadEx, fdWriteEx,
                 fsSeekEx, fdCloseEx, fsStatEx, fsReaddirEx, fsMkdirEx, fsUnlinkEx, fsRenameEx,
-                cwdGetEx, cwdSetEx, sysExecEx, sysCompileWatEx, devInfoEx, devIoctlEx, devPollEx};
+                cwdGetEx, cwdSetEx, sysExecEx, sysCompileWatEx, devInfoEx, devIoctlEx, devPollEx,
+                gpuSize, gpuSetFg, gpuSetBg, gpuSetText, gpuFill, gpuCopy, gpuSetCursor};
     }
 
     private record GuestString(String value, int error) {

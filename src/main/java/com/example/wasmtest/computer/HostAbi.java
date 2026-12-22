@@ -75,6 +75,27 @@ public final class HostAbi {
     /** Largest encoded event: header + a full 4096-byte paste payload (already 4-byte aligned). */
     public static final int MAX_EVENT_BYTES = EVENT_HEADER_SIZE + MAX_EVENT_PASTE_BYTES;
 
+    // ---- GLFW key codes/modifiers carried by EV_KEY_DOWN ----
+    public static final int KEY_ESCAPE = 256;
+    public static final int KEY_ENTER = 257;
+    public static final int KEY_TAB = 258;
+    public static final int KEY_BACKSPACE = 259;
+    public static final int KEY_DELETE = 261;
+    public static final int KEY_RIGHT = 262;
+    public static final int KEY_LEFT = 263;
+    public static final int KEY_DOWN = 264;
+    public static final int KEY_UP = 265;
+    public static final int KEY_PAGE_DOWN = 267;
+    public static final int KEY_PAGE_UP = 266;
+    public static final int KEY_HOME = 268;
+    public static final int KEY_END = 269;
+    public static final int KEY_KP_ENTER = 335;
+
+    public static final int MOD_SHIFT = 1;
+    public static final int MOD_CTRL = 2;
+    public static final int MOD_ALT = 4;
+    public static final int MOD_SUPER = 8;
+
     // ---- Power commands for sys_power ----
     public static final int POWER_SHUTDOWN = 0;
     public static final int POWER_REBOOT = 1;
