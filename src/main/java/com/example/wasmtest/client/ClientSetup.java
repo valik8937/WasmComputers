@@ -20,6 +20,7 @@ public final class ClientSetup {
             MenuScreens.register(WasmComputersMod.COMPUTER_CASE_MENU.get(), ComputerCaseScreen::new);
             MenuScreens.register(WasmComputersMod.TERMINAL_MENU.get(), TerminalScreen::new);
             MenuScreens.register(WasmComputersMod.FLASH_DRIVE_MENU.get(), FlashDriveScreen::new);
+            MenuScreens.register(WasmComputersMod.FLASH_DRIVE_SLOT_MENU.get(), FlashDriveScreen::new);
         });
     }
 }

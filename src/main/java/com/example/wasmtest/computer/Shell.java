@@ -1,5 +1,6 @@
 package com.example.wasmtest.computer;
 
+import com.example.wasmtest.ModLog;
 import com.example.wasmtest.ServerLimits;
 import com.example.wasmtest.component.ComponentType;
 import com.example.wasmtest.i18n.ModLang;
@@ -183,6 +184,10 @@ public final class Shell {
             }
             case "sysinfo", "components" -> {
                 printSysInfo(hw, fs, terminal);
+                return Outcome.handled();
+            }
+            case "log", "logs", "dmesg" -> {
+                printLog(terminal);
                 return Outcome.handled();
             }
             case "uname" -> {
@@ -664,6 +669,17 @@ public final class Shell {
                 fs.usedBytes(), fs.capacityBytes(), fs.drives().size()));
         terminal.println(ModLang.tr("shell.wasmtest.sysinfo.cwd", fs.cwd()));
         terminal.println(ModLang.tr("shell.wasmtest.sysinfo.host_api"));
+    }
+
+    private static void printLog(TerminalBuffer terminal) {
+        List<String> entries = ModLog.recent();
+        if (entries.isEmpty()) {
+            terminal.println(ModLang.tr("shell.wasmtest.log.empty"));
+            return;
+        }
+        for (String entry : entries) {
+            terminal.println(entry);
+        }
     }
 
     // ------------------------------------------------------------------

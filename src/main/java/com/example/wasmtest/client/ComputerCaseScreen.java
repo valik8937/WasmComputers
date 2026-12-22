@@ -1,12 +1,18 @@
 package com.example.wasmtest.client;
 
 import com.example.wasmtest.WasmComputersMod;
+import com.example.wasmtest.component.ComponentItem;
+import com.example.wasmtest.component.ComponentType;
 import com.example.wasmtest.computer.ComputerCaseMenu;
+import com.example.wasmtest.network.ModNetwork;
+import com.example.wasmtest.network.OpenFlashDrivePacket;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.ItemStack;
 
 /**
  * Renders the OpenComputers-style motherboard GUI and handles the power button.
@@ -72,6 +78,13 @@ public class ComputerCaseScreen extends AbstractContainerScreen<ComputerCaseMenu
             // so delegate to the standard helper for hovered items in machine and player slots.
             this.renderTooltip(graphics, mouseX, mouseY);
         }
+
+        if (this.hoveredSlot != null && this.hoveredSlot.index < ComputerCaseMenu.MACHINE_SLOTS
+                && isFlashDrive(this.hoveredSlot.getItem())) {
+            graphics.drawString(this.font,
+                    Component.translatable("gui.wasmtest.slot.open_flash").getString(),
+                    this.leftPos, this.topPos + this.imageHeight + 4, 0xFF7FE7F2, false);
+        }
     }
 
     @Override
@@ -82,7 +95,37 @@ public class ComputerCaseScreen extends AbstractContainerScreen<ComputerCaseMenu
             }
             return true;
         }
+        if (button == 1 && this.menu.getCarried().isEmpty()) {
+            int flashSlot = flashSlotAt(mouseX, mouseY);
+            if (flashSlot >= 0) {
+                ModNetwork.sendToServer(new OpenFlashDrivePacket(this.menu.containerId, flashSlot));
+                return true;
+            }
+        }
         return super.mouseClicked(mouseX, mouseY, button);
+    }
+
+    private static boolean isFlashDrive(ItemStack stack) {
+        if (stack == null || stack.isEmpty() || !(stack.getItem() instanceof ComponentItem componentItem)) {
+            return false;
+        }
+        ComponentType type = componentItem.getComponentType();
+        return type == ComponentType.FLASH_DRIVE || type == ComponentType.BIOS_FLASH_DRIVE;
+    }
+
+    private int flashSlotAt(double mouseX, double mouseY) {
+        for (int index = 0; index < ComputerCaseMenu.MACHINE_SLOTS && index < this.menu.slots.size(); index++) {
+            Slot slot = this.menu.slots.get(index);
+            if (slot == null || !isFlashDrive(slot.getItem())) {
+                continue;
+            }
+            double x = mouseX - (this.leftPos + slot.x);
+            double y = mouseY - (this.topPos + slot.y);
+            if (x >= 0.0D && x < 16.0D && y >= 0.0D && y < 16.0D) {
+                return index;
+            }
+        }
+        return -1;
     }
 
     private boolean isOverPowerButton(double mouseX, double mouseY) {

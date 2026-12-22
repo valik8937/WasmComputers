@@ -1,6 +1,7 @@
 package com.example.wasmtest.computer;
 
 import com.example.wasmtest.WasmComputersMod;
+import com.example.wasmtest.ModLog;
 import com.example.wasmtest.component.ComponentItem;
 import com.example.wasmtest.component.ComponentType;
 import com.example.wasmtest.i18n.ModLang;
@@ -8,6 +9,7 @@ import com.example.wasmtest.network.FlashDriveActionPacket;
 import com.example.wasmtest.network.FlashDriveSyncPacket;
 import com.example.wasmtest.network.ModNetwork;
 import com.example.wasmtest.network.OpenEditorPacket;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
@@ -15,8 +17,6 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.storage.LevelResource;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.nio.charset.CharacterCodingException;
 import java.nio.file.Path;
@@ -31,7 +31,6 @@ import java.util.UUID;
  * {@code <world>/wasm_data/<uuid>/filesystem.wfs} image immediately.
  */
 public class FlashDriveMenu extends AbstractContainerMenu {
-    private static final Logger LOGGER = LoggerFactory.getLogger(FlashDriveMenu.class);
     private static final int CLAIM_SLOT = 0;
 
     private final InteractionHand hand;
@@ -43,6 +42,9 @@ public class FlashDriveMenu extends AbstractContainerMenu {
     private UUID driveId;
     private String currentPath = "/";
     private boolean valid;
+    private ComputerCaseBlockEntity computer;
+    private BlockPos computerPos;
+    private int computerSlot = -1;
 
     public FlashDriveMenu(int containerId, Inventory playerInventory, boolean offhand) {
         super(WasmComputersMod.FLASH_DRIVE_MENU.get(), containerId);
@@ -52,20 +54,21 @@ public class FlashDriveMenu extends AbstractContainerMenu {
             this.serverSide = true;
             this.owner = serverPlayer;
             this.stack = serverPlayer.getItemInHand(this.hand);
-            if (!isFlashDrive(this.stack) || serverPlayer.getServer() == null) {
+            ComponentType driveType = flashType(this.stack);
+            if (driveType == null || serverPlayer.getServer() == null) {
                 this.valid = false;
                 return;
             }
             this.dataRoot = serverPlayer.getServer().getWorldPath(LevelResource.ROOT)
                     .resolve(DriveStorage.DATA_DIRECTORY);
             try {
-                this.filesystem = DriveStorage.loadForOwner(this.stack, ComponentType.FLASH_DRIVE,
+                this.filesystem = DriveStorage.loadForOwner(this.stack, driveType,
                         this.dataRoot, this, CLAIM_SLOT);
                 this.driveId = DriveStorage.storedUuid(this.stack.getTag());
                 this.valid = this.driveId != null;
             } catch (RuntimeException e) {
-                LOGGER.error("Failed to open flash drive file manager for {}",
-                        serverPlayer.getName().getString(), e);
+                ModLog.error("Failed to open flash drive file manager for "
+                        + serverPlayer.getName().getString(), e);
                 this.valid = false;
             }
         } else {
@@ -74,10 +77,51 @@ public class FlashDriveMenu extends AbstractContainerMenu {
         }
     }
 
+    /**
+     * Opens the file manager for a flash drive installed in a computer case slot. The menu
+     * edits the same in-memory filesystem the computer has mounted, so changes are visible
+     * in WASM-OS immediately and are written back through the computer's drive storage.
+     */
+    public FlashDriveMenu(int containerId, Inventory playerInventory, BlockPos computerPos, int slot) {
+        super(WasmComputersMod.FLASH_DRIVE_SLOT_MENU.get(), containerId);
+        this.hand = InteractionHand.MAIN_HAND;
+        this.computerPos = computerPos;
+        this.computerSlot = slot;
+        Player player = playerInventory.player;
+        if (player instanceof ServerPlayer serverPlayer) {
+            this.serverSide = true;
+            this.owner = serverPlayer;
+            if (serverPlayer.level().getBlockEntity(computerPos) instanceof ComputerCaseBlockEntity caseComputer) {
+                this.computer = caseComputer;
+                this.stack = caseComputer.getItem(slot);
+                ComponentType type = flashType(this.stack);
+                MountedDrive drive = caseComputer.getMountedDrive(slot);
+                if (type != null && drive != null && drive.type() == type) {
+                    this.filesystem = drive.filesystem();
+                    this.driveId = DriveStorage.storedUuid(this.stack.getTag());
+                    this.valid = this.driveId != null;
+                } else {
+                    this.valid = false;
+                }
+            } else {
+                this.valid = false;
+            }
+        } else {
+            this.serverSide = false;
+            this.valid = true;
+        }
+    }
+
+    private static ComponentType flashType(ItemStack stack) {
+        if (stack == null || stack.isEmpty() || !(stack.getItem() instanceof ComponentItem componentItem)) {
+            return null;
+        }
+        ComponentType type = componentItem.getComponentType();
+        return type == ComponentType.FLASH_DRIVE || type == ComponentType.BIOS_FLASH_DRIVE ? type : null;
+    }
+
     private static boolean isFlashDrive(ItemStack stack) {
-        return !stack.isEmpty()
-                && stack.getItem() instanceof ComponentItem componentItem
-                && componentItem.getComponentType() == ComponentType.FLASH_DRIVE;
+        return flashType(stack) != null;
     }
 
     public boolean isReady() {
@@ -92,6 +136,18 @@ public class FlashDriveMenu extends AbstractContainerMenu {
         if (!isReady() || serverPlayer != owner) {
             return false;
         }
+        if (computer != null) {
+            if (computerPos == null || serverPlayer.level().getBlockEntity(computerPos) != computer
+                    || !computer.stillValid(serverPlayer)) {
+                return false;
+            }
+            ItemStack installed = computer.getItem(computerSlot);
+            if (!isFlashDrive(installed)) {
+                return false;
+            }
+            UUID id = DriveStorage.storedUuid(installed.getTag());
+            return driveId != null && driveId.equals(id);
+        }
         ItemStack held = serverPlayer.getItemInHand(hand);
         if (!isFlashDrive(held)) {
             return false;
@@ -104,17 +160,32 @@ public class FlashDriveMenu extends AbstractContainerMenu {
         if (!serverSide || filesystem == null || !filesystem.isDirty()) {
             return true;
         }
+        if (computer != null) {
+            boolean saved = computer.saveMountedDrive(computerSlot);
+            if (!saved) {
+                ModLog.error("Failed to save flash drive in computer slot " + computerSlot
+                        + " at " + computerPos);
+            }
+            if (saved && owner != null) {
+                owner.getInventory().setChanged();
+            }
+            return saved;
+        }
         if (stack.isEmpty() || dataRoot == null) {
             return false;
         }
         try {
             boolean saved = DriveStorage.save(stack, filesystem, dataRoot);
+            if (!saved) {
+                ModLog.error("Failed to save flash drive image for "
+                        + (owner == null ? "unknown player" : owner.getName().getString()));
+            }
             if (saved && owner != null) {
                 owner.getInventory().setChanged();
             }
             return saved;
         } catch (RuntimeException e) {
-            LOGGER.error("Failed to save flash drive image", e);
+            ModLog.error("Failed to save flash drive image", e);
             return false;
         }
     }
@@ -384,7 +455,9 @@ public class FlashDriveMenu extends AbstractContainerMenu {
     public void removed(Player player) {
         if (serverSide && owner != null) {
             saveFilesystem();
-            DriveStorage.releaseOwner(this);
+            if (computer == null) {
+                DriveStorage.releaseOwner(this);
+            }
             ModNetwork.clearFlashPlayerState(owner);
         }
         super.removed(player);

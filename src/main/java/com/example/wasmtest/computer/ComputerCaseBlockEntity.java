@@ -1,6 +1,7 @@
 package com.example.wasmtest.computer;
 
 import com.example.wasmtest.WasmComputersMod;
+import com.example.wasmtest.ModLog;
 import com.example.wasmtest.component.ComponentItem;
 import com.example.wasmtest.component.ComponentType;
 import com.example.wasmtest.i18n.ModLang;
@@ -24,8 +25,6 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.LevelResource;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -67,8 +66,6 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
     public static final int PROGRAM_WORKERS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
     public static final int PROGRAM_QUEUE_CAPACITY = 32;
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(ComputerCaseBlockEntity.class);
-
     private static final ExecutorService PROGRAM_EXECUTOR = new ThreadPoolExecutor(
             PROGRAM_WORKERS,
             PROGRAM_WORKERS,
@@ -97,6 +94,8 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
     private volatile boolean pendingSync;
     private volatile int runGeneration;
     private boolean drivesPendingLoad;
+    private String pendingWorkingDir;
+    private boolean workingDirPending;
     private int syncCooldown;
     private RunGuard activeGuard;
     private ExecutionSession session;
@@ -229,17 +228,56 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
             try {
                 driveFs = DriveStorage.loadForOwner(stack, type, root, this, slot);
             } catch (RuntimeException e) {
-                LOGGER.error("Failed to load drive in slot {} of computer at {}; mounting a fresh drive",
-                        slot, worldPosition, e);
+                ModLog.error("Computer at " + worldPosition + ": failed to load drive in slot "
+                        + slot + "; mounting a fresh drive", e);
                 driveFs = DriveStorage.loadFromBlob(null, type);
             }
             drivesBySlot.put(slot, new MountedDrive(slot, type, driveFs));
         }
         applyMounts();
+        restorePendingWorkingDir();
+    }
+
+    /**
+     * Applies the saved working directory only after all drives have been mounted.
+     * {@link net.minecraft.world.level.block.entity.BlockEntity#load(CompoundTag)} runs
+     * before the block entity receives its level, so drive loading is deferred to the first
+     * server tick; restoring the working directory earlier would silently fall back to
+     * {@code /}.
+     */
+    private void restorePendingWorkingDir() {
+        if (!workingDirPending) {
+            return;
+        }
+        workingDirPending = false;
+        String target = pendingWorkingDir;
+        pendingWorkingDir = null;
+        if (target != null) {
+            filesystem.setCwd(target);
+        } else {
+            filesystem.setCwd(filesystem.homePath());
+        }
     }
 
     private void applyMounts() {
         filesystem.setDrives(drivesBySlot.values());
+    }
+
+    /** Returns the mounted drive in a slot, loading pending drives when the level is ready. */
+    public MountedDrive getMountedDrive(int slot) {
+        if (drivesPendingLoad && dataRoot() != null) {
+            loadDrivesFromItems();
+        }
+        return drivesBySlot.get(slot);
+    }
+
+    /** Saves one mounted drive for the file manager and marks the block entity changed. */
+    public boolean saveMountedDrive(int slot) {
+        boolean saved = flushDrive(slot);
+        if (saved) {
+            setChanged();
+        }
+        return saved;
     }
 
     // ------------------------------------------------------------------
@@ -303,22 +341,23 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         }
     }
 
-    private void flushDrive(int slot) {
+    private boolean flushDrive(int slot) {
         MountedDrive drive = drivesBySlot.get(slot);
         if (drive == null || !drive.filesystem().isDirty()) {
-            return;
+            return true;
         }
         ItemStack stack = items.get(slot);
         Path root = dataRoot();
         if (!stack.isEmpty() && stack.getItem() instanceof ComponentItem componentItem
                 && componentItem.getComponentType() == drive.type() && root != null) {
-            DriveStorage.save(stack, drive.filesystem(), root);
+            return DriveStorage.save(stack, drive.filesystem(), root);
         } else if (root == null) {
             // World path unavailable (for example during unload); keep the dirty flag so a
             // later save can still persist the image.
-            return;
+            return false;
         } else {
             drive.filesystem().clearDirty();
+            return true;
         }
     }
 
@@ -529,6 +568,8 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         HardwareInfo info = hardware();
         List<String> missing = info.missingForBoot();
         if (!missing.isEmpty()) {
+            ModLog.warn("Computer at " + worldPosition + ": cannot power on, missing hardware: "
+                    + String.join(", ", missing));
             if (player != null) {
                 player.displayClientMessage(
                         Component.translatable("message." + WasmComputersMod.MODID + ".missing_hardware", String.join(", ", missing)),
@@ -625,6 +666,8 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         filesystem.clearTmpfs();
         filesystem.setCwd(filesystem.homePath());
         if (bootInfo == null) {
+            ModLog.warn("Computer at " + worldPosition
+                    + ": no bootable BIOS firmware found (missing core.wasm/boot.wat)");
             cancelTask();
             runGeneration++;
             terminal.println(ModLang.tr("terminal.wasmtest.boot.title"));
@@ -658,7 +701,8 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         String first = line.substring(0, end).toLowerCase(java.util.Locale.ROOT);
         return switch (first) {
             case "reboot", "restart", "shutdown", "poweroff", "halt",
-                 "micro", "edit", "nano", "clear", "cls", "sysinfo", "components" -> true;
+                 "micro", "edit", "nano", "clear", "cls", "sysinfo", "components",
+                 "log", "logs", "dmesg" -> true;
             default -> false;
         };
     }
@@ -884,6 +928,8 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         if (server == null) {
             activeGuard = null;
             busy = false;
+            ModLog.error("Computer at " + worldPosition
+                    + ": server unavailable while launching " + name);
             terminal.println(ModLang.tr("terminal.wasmtest.error.server_unavailable"));
             pendingSync = true;
             return;
@@ -905,6 +951,8 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
                         }
                     }, limits, guard, peripherals, launchSession, gpu);
                 } catch (Throwable t) {
+                    ModLog.error("Computer at " + worldPosition
+                            + ": uncaught error while running " + name, t);
                     result = ComputerRuntime.RunResult.failure(
                             t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
                 }
@@ -914,6 +962,8 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         } catch (RejectedExecutionException e) {
             activeGuard = null;
             busy = false;
+            ModLog.error("Computer at " + worldPosition
+                    + ": program queue rejected " + name, e);
             terminal.println(ModLang.tr("terminal.wasmtest.error.queue_unavailable"));
             pendingSync = true;
             return;
@@ -935,12 +985,20 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         flushDirtyDrives();
         if (powered) {
             terminal.ensureNewline();
-            if (result.timedOut() || result.interrupted()) {
+            if (result.timedOut()) {
+                ModLog.error("Computer at " + worldPosition
+                        + ": program " + name + " timed out and was stopped");
+                terminal.println(ModLang.tr("terminal.wasmtest.error.timeout", name));
+            } else if (result.interrupted()) {
+                ModLog.info("Computer at " + worldPosition
+                        + ": program " + name + " was interrupted");
                 terminal.println(ModLang.tr("terminal.wasmtest.error.timeout", name));
             } else if (!result.ok()) {
                 String error = result.error() == null
                         ? ModLang.tr("terminal.wasmtest.error.unknown_failure")
                         : result.error();
+                ModLog.error("Computer at " + worldPosition
+                        + ": program " + name + " failed: " + error);
                 terminal.println(ModLang.tr("terminal.wasmtest.error.program_failed", name, error));
             }
         }
@@ -970,12 +1028,9 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         terminal.deserialize(tag.getString("Terminal"));
         items.clear();
         ContainerHelper.loadAllItems(tag, items);
+        this.pendingWorkingDir = tag.contains("WorkingDir") ? tag.getString("WorkingDir") : null;
+        this.workingDirPending = true;
         loadDrivesFromItems();
-        if (tag.contains("WorkingDir")) {
-            filesystem.setCwd(tag.getString("WorkingDir"));
-        } else {
-            filesystem.setCwd(filesystem.homePath());
-        }
         gpu.clear();
         gpu.clearProgramOwned();
         lastBroadcast = null;

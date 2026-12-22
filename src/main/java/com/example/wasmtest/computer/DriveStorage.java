@@ -1,5 +1,6 @@
 package com.example.wasmtest.computer;
 
+import com.example.wasmtest.ModLog;
 import com.example.wasmtest.component.ComponentType;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
@@ -49,13 +50,13 @@ public final class DriveStorage {
     private static final int IMAGE_MAGIC = 0x57445331; // "WDS1"
     private static final int HEADER_BYTES = 8;
 
-    // java.util.logging instead of slf4j: DriveStorage is exercised by plain JUnit tests
-    // without the Minecraft/Forge classpath.
+    // Routed through ModLog so drive errors reach the Minecraft log and the in-game log
+    // command, while still working in plain JUnit tests (ModLog falls back to JUL).
     private static final Log LOGGER = new Log();
 
     private static final class Log {
         void info(String format, Object... args) {
-            java.util.logging.Logger.getLogger(DriveStorage.class.getName()).info(format(format, args));
+            ModLog.info(format(format, args));
         }
         void error(String format, Object... args) {
             Throwable error = null;
@@ -63,8 +64,7 @@ public final class DriveStorage {
                 error = (Throwable) args[args.length - 1];
                 args = Arrays.copyOf(args, args.length - 1);
             }
-            java.util.logging.Logger.getLogger(DriveStorage.class.getName())
-                    .log(java.util.logging.Level.SEVERE, format(format, args), error);
+            ModLog.error(format(format, args), error);
         }
         private static String format(String format, Object... args) {
             StringBuilder out = new StringBuilder();

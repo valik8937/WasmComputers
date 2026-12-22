@@ -1,20 +1,28 @@
 package com.example.wasmtest.network;
 
 import com.example.wasmtest.WasmComputersMod;
+import com.example.wasmtest.ModLog;
 import com.example.wasmtest.client.ClientPacketHandlers;
+import com.example.wasmtest.component.ComponentItem;
+import com.example.wasmtest.component.ComponentType;
 import com.example.wasmtest.computer.ComputerCaseBlockEntity;
+import com.example.wasmtest.computer.ComputerCaseMenu;
 import com.example.wasmtest.computer.EditorLimits;
 import com.example.wasmtest.computer.FlashDriveMenu;
 import com.example.wasmtest.computer.TerminalMenu;
 import com.example.wasmtest.computer.VirtualFileSystem;
 import com.example.wasmtest.i18n.ModLang;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.SimpleMenuProvider;
+import net.minecraft.world.item.ItemStack;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.fml.loading.FMLEnvironment;
 import net.minecraftforge.network.NetworkDirection;
 import net.minecraftforge.network.NetworkEvent;
 import net.minecraftforge.network.NetworkRegistry;
+import net.minecraftforge.network.NetworkHooks;
 import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
@@ -32,7 +40,7 @@ import java.util.function.Supplier;
  * are transferred in bounded chunks with expiring transfer ids.
  */
 public final class ModNetwork {
-    private static final String PROTOCOL_VERSION = "6";
+    private static final String PROTOCOL_VERSION = "7";
 
     public static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(WasmComputersMod.MODID, "main"),
@@ -49,6 +57,7 @@ public final class ModNetwork {
         final RateLimiter rawInput = new RateLimiter(256, 200.0D);
         final RateLimiter resync = new RateLimiter(8, 4.0D);
         final RateLimiter editor = new RateLimiter(128, 256.0D);
+        final RateLimiter openFlash = new RateLimiter(16, 4.0D);
         final RateLimiter flashAction = new RateLimiter(40, 20.0D);
         final RateLimiter flashUpload = new RateLimiter(512, 1024.0D);
     }
@@ -86,6 +95,9 @@ public final class ModNetwork {
         CHANNEL.registerMessage(nextMessageId++, FlashDriveSyncPacket.class,
                 FlashDriveSyncPacket::encode, FlashDriveSyncPacket::decode, ModNetwork::handleFlashSync,
                 Optional.of(NetworkDirection.PLAY_TO_CLIENT));
+        CHANNEL.registerMessage(nextMessageId++, OpenFlashDrivePacket.class,
+                OpenFlashDrivePacket::encode, OpenFlashDrivePacket::decode, ModNetwork::handleOpenFlashDrive,
+                Optional.of(NetworkDirection.PLAY_TO_SERVER));
     }
 
     public static void sendToPlayer(ServerPlayer player, Object message) {
@@ -204,6 +216,8 @@ public final class ModNetwork {
                         message.name(), message.chunkIndex(), message.chunkCount(), message.totalBytes(),
                         message.chunk(), System.currentTimeMillis());
             } catch (IllegalArgumentException | IllegalStateException e) {
+                ModLog.warn("Rejected editor transfer from "
+                        + sender.getName().getString() + ": " + e.getMessage());
                 sendToPlayer(sender, new EditorResultPacket(message.containerId(), false,
                         ModLang.tr("network.wasmtest.transfer_invalid")));
                 return;
@@ -215,6 +229,8 @@ public final class ModNetwork {
             try {
                 code = result.assembler().assembleUtf8();
             } catch (CharacterCodingException e) {
+                ModLog.warn("Editor transfer from "
+                        + sender.getName().getString() + " is not valid UTF-8");
                 sendToPlayer(sender, new EditorResultPacket(message.containerId(), false,
                         ModLang.tr("network.wasmtest.invalid_encoding")));
                 return;
@@ -248,6 +264,52 @@ public final class ModNetwork {
         context.setPacketHandled(true);
     }
 
+    private static void handleOpenFlashDrive(OpenFlashDrivePacket message, Supplier<NetworkEvent.Context> contextSupplier) {
+        NetworkEvent.Context context = contextSupplier.get();
+        ServerPlayer sender = context.getSender();
+        context.enqueueWork(() -> {
+            if (sender == null || sender.hasDisconnected() || sender.isRemoved()) {
+                return;
+            }
+            if (!(sender.containerMenu instanceof ComputerCaseMenu menu)
+                    || menu.containerId != message.containerId()
+                    || !menu.stillValid(sender)) {
+                return;
+            }
+            if (!limitsFor(sender).openFlash.tryAcquire()) {
+                return;
+            }
+            if (!(sender.level().getBlockEntity(menu.getCasePos()) instanceof ComputerCaseBlockEntity computer)
+                    || !computer.stillValid(sender)) {
+                return;
+            }
+            int slot = message.slot();
+            if (slot < 0 || slot >= ComputerCaseBlockEntity.SLOT_COUNT) {
+                return;
+            }
+            ItemStack stack = computer.getItem(slot);
+            if (stack.isEmpty() || !(stack.getItem() instanceof ComponentItem componentItem)) {
+                return;
+            }
+            ComponentType type = componentItem.getComponentType();
+            if (type != ComponentType.FLASH_DRIVE && type != ComponentType.BIOS_FLASH_DRIVE) {
+                return;
+            }
+            if (computer.getMountedDrive(slot) == null) {
+                return;
+            }
+            SimpleMenuProvider provider = new SimpleMenuProvider(
+                    (containerId, inventory, p) -> new FlashDriveMenu(containerId, inventory,
+                            menu.getCasePos(), slot),
+                    Component.translatable("gui.wasmtest.flash.title"));
+            NetworkHooks.openScreen(sender, provider, buffer -> {
+                buffer.writeBlockPos(menu.getCasePos());
+                buffer.writeVarInt(slot);
+            });
+        });
+        context.setPacketHandled(true);
+    }
+
     private static void handleFlashUpload(FlashDriveUploadPacket message, Supplier<NetworkEvent.Context> contextSupplier) {
         NetworkEvent.Context context = contextSupplier.get();
         ServerPlayer sender = context.getSender();
@@ -267,6 +329,8 @@ public final class ModNetwork {
                         label, message.chunkIndex(), message.chunkCount(), message.totalBytes(), message.chunk(),
                         System.currentTimeMillis());
             } catch (IllegalArgumentException | IllegalStateException e) {
+                ModLog.warn("Rejected flash upload from "
+                        + sender.getName().getString() + ": " + e.getMessage());
                 menu.sendError(sender, message.transferId(), ModLang.tr("network.wasmtest.transfer_invalid"));
                 return;
             }
