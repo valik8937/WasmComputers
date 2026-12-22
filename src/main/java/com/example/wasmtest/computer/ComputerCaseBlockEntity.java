@@ -6,7 +6,8 @@ import com.example.wasmtest.component.ComponentType;
 import com.example.wasmtest.i18n.ModLang;
 import com.example.wasmtest.network.ModNetwork;
 import com.example.wasmtest.network.OpenEditorPacket;
-import com.example.wasmtest.network.TerminalSyncPacket;
+import com.example.wasmtest.network.TerminalDeltaPacket;
+import com.example.wasmtest.network.TerminalRawInputPacket;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
 import net.minecraft.nbt.CompoundTag;
@@ -38,14 +39,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The computer case: holds the hardware components, powers the machine, runs the WASM
@@ -66,10 +63,6 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
     /** Second peripheral bay: storage, a radio card, or an internet card. */
     public static final int SLOT_PERIPHERAL_2 = 8;
 
-    /** Maximum runtime of one program before it is interrupted. */
-    public static final int MAX_PROGRAM_MILLIS = 10_000;
-    /** How many trailing terminal lines are sent to open terminals. */
-    public static final int MAX_SYNC_LINES = 120;
     /** Bounded worker pool shared by all computer cases. */
     public static final int PROGRAM_WORKERS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
     public static final int PROGRAM_QUEUE_CAPACITY = 32;
@@ -89,20 +82,15 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
             },
             new ThreadPoolExecutor.AbortPolicy());
 
-    private static final ScheduledExecutorService TIMEOUT_SCHEDULER = Executors.newSingleThreadScheduledExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "wasm-computer-timeout");
-        thread.setDaemon(true);
-        return thread;
-    });
-
     private final NonNullList<ItemStack> items = NonNullList.withSize(SLOT_COUNT, ItemStack.EMPTY);
     private final Map<Integer, MountedDrive> drivesBySlot = new LinkedHashMap<>();
     private RadioDevice radioDevice;
     private NetDevice netDevice;
     private final ComputerFilesystem filesystem = new ComputerFilesystem();
     private final TerminalBuffer terminal = new TerminalBuffer();
+    private final GpuScreenBuffer gpu = new GpuScreenBuffer();
     private final Set<ServerPlayer> viewers = new HashSet<>();
-    private final AtomicBoolean timedOut = new AtomicBoolean(false);
+    private final LegacyLineEditor legacyEditor = new LegacyLineEditor();
 
     private boolean powered;
     private volatile boolean busy;
@@ -111,8 +99,11 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
     private boolean drivesPendingLoad;
     private int syncCooldown;
     private RunGuard activeGuard;
+    private ExecutionSession session;
     private Future<?> runningTask;
-    private ScheduledFuture<?> timeoutHandle;
+    private GpuScreenBuffer.Snapshot lastBroadcast;
+    private long screenSeq;
+    private long syncedGpuRevision = -1L;
 
     public ComputerCaseBlockEntity(BlockPos pos, BlockState state) {
         super(WasmComputersMod.COMPUTER_CASE_BE.get(), pos, state);
@@ -371,6 +362,9 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         if (flushDirtyDrives()) {
             setChanged();
         }
+        if (gpu.revision() != syncedGpuRevision) {
+            pendingSync = true;
+        }
         // Output produced by a background program is streamed at most every second tick
         // so a chatty program cannot flood the network connection.
         if (pendingSync) {
@@ -387,27 +381,42 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
             return;
         }
         viewers.add(player);
-        ModNetwork.sendToPlayer(player, buildSyncPacket());
+        if (!gpu.isProgramOwned()) {
+            renderLegacyScreen();
+        }
+        long revision = gpu.revision();
+        GpuScreenBuffer.Snapshot snapshot = gpu.snapshot();
+        lastBroadcast = null;
+        ModNetwork.sendToPlayer(player, TerminalDeltaPacket.full(worldPosition, screenSeq,
+                powered, busy, filesystem.usedBytes(), filesystem.capacityBytes(), filesystem.cwd(),
+                snapshot));
+        syncedGpuRevision = revision;
     }
 
     public void removeViewer(ServerPlayer player) {
         viewers.remove(player);
     }
 
-    private TerminalSyncPacket buildSyncPacket() {
-        List<String> all = terminal.lines();
-        List<String> lines = all.size() > MAX_SYNC_LINES ? all.subList(all.size() - MAX_SYNC_LINES, all.size()) : all;
-        return new TerminalSyncPacket(worldPosition, powered, busy,
-                filesystem.usedBytes(), filesystem.capacityBytes(), filesystem.cwd(), List.copyOf(lines));
+    /** Sends a full cell snapshot to one viewer (used after a seq desync). */
+    public void sendFullScreen(ServerPlayer player) {
+        if (level == null || level.isClientSide || player == null) {
+            return;
+        }
+        if (!gpu.isProgramOwned()) {
+            renderLegacyScreen();
+        }
+        GpuScreenBuffer.Snapshot snapshot = gpu.snapshot();
+        ModNetwork.sendToPlayer(player, TerminalDeltaPacket.full(worldPosition, screenSeq,
+                powered, busy, filesystem.usedBytes(), filesystem.capacityBytes(), filesystem.cwd(),
+                snapshot));
     }
 
     private void syncToViewers() {
         pendingSync = false;
         syncCooldown = 0;
-        if (level == null || level.isClientSide || viewers.isEmpty()) {
+        if (level == null || level.isClientSide) {
             return;
         }
-        TerminalSyncPacket packet = buildSyncPacket();
         Iterator<ServerPlayer> iterator = viewers.iterator();
         while (iterator.hasNext()) {
             ServerPlayer viewer = iterator.next();
@@ -415,10 +424,87 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
                     || !(viewer.containerMenu instanceof TerminalMenu menu)
                     || !menu.getCasePos().equals(worldPosition)) {
                 iterator.remove();
-                continue;
             }
+        }
+        if (viewers.isEmpty()) {
+            lastBroadcast = null;
+            syncedGpuRevision = gpu.revision();
+            return;
+        }
+        if (!gpu.isProgramOwned()) {
+            renderLegacyScreen();
+        }
+        long revision = gpu.revision();
+        GpuScreenBuffer.Snapshot snapshot = gpu.snapshot();
+        long seq = ++screenSeq;
+        TerminalDeltaPacket packet;
+        if (lastBroadcast == null || lastBroadcast.width() != snapshot.width()
+                || lastBroadcast.height() != snapshot.height()) {
+            packet = TerminalDeltaPacket.full(worldPosition, seq, powered, busy,
+                    filesystem.usedBytes(), filesystem.capacityBytes(), filesystem.cwd(), snapshot);
+        } else {
+            packet = TerminalDeltaPacket.delta(worldPosition, seq, powered, busy,
+                    filesystem.usedBytes(), filesystem.capacityBytes(), filesystem.cwd(),
+                    lastBroadcast, snapshot);
+        }
+        for (ServerPlayer viewer : viewers) {
             ModNetwork.sendToPlayer(viewer, packet);
         }
+        lastBroadcast = snapshot;
+        syncedGpuRevision = revision;
+    }
+
+    /**
+     * Renders the legacy v1 text transcript + line-editor prompt into the cell grid.
+     * Used only while the guest has not taken ownership through {@code env.gpu_*}.
+     */
+    private void renderLegacyScreen() {
+        int width = gpu.width();
+        int height = gpu.height();
+        List<String> wrapped = new ArrayList<>();
+        for (String line : terminal.lines()) {
+            wrapLegacyLine(line, width, wrapped);
+        }
+        if (powered) {
+            String prompt = buildLegacyPrompt(width);
+            wrapped.add(prompt);
+            int cursorColumn = Math.min(width - 1, prompt.codePointCount(0, prompt.length()));
+            int start = Math.max(0, wrapped.size() - height);
+            List<String> visible = wrapped.size() > height
+                    ? wrapped.subList(start, wrapped.size()) : wrapped;
+            gpu.renderPlainLines(visible, cursorColumn, visible.size() - 1, true);
+        } else {
+            int start = Math.max(0, wrapped.size() - height);
+            List<String> visible = wrapped.size() > height
+                    ? wrapped.subList(start, wrapped.size()) : wrapped;
+            gpu.renderPlainLines(visible, 0, 0, false);
+        }
+    }
+
+    private static void wrapLegacyLine(String line, int width, List<String> out) {
+        if (line == null || line.isEmpty()) {
+            out.add("");
+            return;
+        }
+        int start = 0;
+        while (start < line.length()) {
+            int remaining = line.codePointCount(start, line.length());
+            int take = Math.min(width, remaining);
+            int end = line.offsetByCodePoints(start, take);
+            out.add(line.substring(start, end));
+            start = end;
+        }
+    }
+
+    private String buildLegacyPrompt(int width) {
+        String full = filesystem.cwd() + " > " + legacyEditor.text();
+        int count = full.codePointCount(0, full.length());
+        if (count <= width) {
+            return full;
+        }
+        int tailCount = Math.max(1, width - 3);
+        int start = full.offsetByCodePoints(0, count - tailCount);
+        return "..." + full.substring(start);
     }
 
     // ------------------------------------------------------------------
@@ -455,6 +541,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
             return;
         }
         powered = true;
+        ensureSession();
         startBoot();
         setChanged();
         pendingSync = true;
@@ -466,6 +553,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         powered = false;
         runGeneration++;
         cancelTask();
+        closeSession();
         releasePeripherals();
         if (flushDirtyDrives() || wasPowered) {
             setChanged();
@@ -482,6 +570,8 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         }
         runGeneration++;
         cancelTask();
+        closeSession();
+        ensureSession();
         flushDirtyDrives();
         terminal.clear();
         startBoot();
@@ -490,9 +580,48 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         syncToViewers();
     }
 
+    private ExecutionSession ensureSession() {
+        if (session == null) {
+            session = new ExecutionSession(HostAbi.CPU_SPIN_LIMIT_MS, this::schedulePowerRequest);
+        }
+        return session;
+    }
+
+    private void closeSession() {
+        if (session != null) {
+            session.close();
+            session = null;
+        }
+    }
+
+    /**
+     * Handles {@code sys_power} from a guest. The request runs on the server thread because
+     * powering off/rebooting cancels the current run and mutates the block entity.
+     */
+    private void schedulePowerRequest(int command) {
+        if (command != HostAbi.POWER_SHUTDOWN && command != HostAbi.POWER_REBOOT) {
+            return;
+        }
+        MinecraftServer server = level != null ? level.getServer() : null;
+        if (server == null) {
+            return;
+        }
+        server.execute(() -> {
+            if (command == HostAbi.POWER_SHUTDOWN) {
+                powerOff();
+            } else if (command == HostAbi.POWER_REBOOT) {
+                reboot();
+            }
+        });
+    }
+
     private void startBoot() {
         ComputerFilesystem.BiosBoot bootInfo = filesystem.findBiosBoot();
         terminal.clear();
+        gpu.clear();
+        gpu.clearProgramOwned();
+        lastBroadcast = null;
+        legacyEditor.reset();
         filesystem.clearTmpfs();
         filesystem.setCwd(filesystem.homePath());
         if (bootInfo == null) {
@@ -532,6 +661,57 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
                  "micro", "edit", "nano", "clear", "cls", "sysinfo", "components" -> true;
             default -> false;
         };
+    }
+
+    /**
+     * Handles one raw event from the terminal client. Events are always offered to the
+     * guest event queue; while the legacy v1 shell is active they are also fed into the
+     * server-side line editor that draws the prompt into the cell grid.
+     */
+    public void handleRawInput(TerminalRawInputPacket message, ServerPlayer player) {
+        if (level == null || level.isClientSide || message == null) {
+            return;
+        }
+        if (message.type() == HostAbi.EV_RESIZE) {
+            gpu.resize(message.arg0(), message.arg1());
+            lastBroadcast = null;
+        }
+        if (!powered) {
+            pendingSync = true;
+            syncToViewers();
+            return;
+        }
+        ExecutionSession currentSession = ensureSession();
+        switch (message.type()) {
+            case HostAbi.EV_KEY_DOWN ->
+                    currentSession.events().pushKeyDown(message.arg0(), message.arg1(), message.arg2());
+            case HostAbi.EV_CHAR -> currentSession.events().pushChar(message.arg0());
+            case HostAbi.EV_PASTE -> currentSession.events().pushPaste(message.text());
+            case HostAbi.EV_SCROLL -> currentSession.events().pushScroll(message.arg0());
+            case HostAbi.EV_RESIZE -> currentSession.events().pushResize(message.arg0(), message.arg1());
+            case HostAbi.EV_INTERRUPT -> currentSession.interrupt();
+            default -> {
+            }
+        }
+        handleLegacyInput(message, player);
+        pendingSync = true;
+        syncToViewers();
+    }
+
+    private void handleLegacyInput(TerminalRawInputPacket message, ServerPlayer player) {
+        switch (message.type()) {
+            case HostAbi.EV_CHAR -> legacyEditor.insertCodePoint(message.arg0());
+            case HostAbi.EV_PASTE -> legacyEditor.insertText(message.text());
+            case HostAbi.EV_KEY_DOWN -> {
+                String line = legacyEditor.handleKey(message.arg0(), message.arg2());
+                if (line != null) {
+                    handleCommand(line, player);
+                }
+            }
+            case HostAbi.EV_INTERRUPT -> legacyEditor.clearInput();
+            default -> {
+            }
+        }
     }
 
     public void handleCommand(String rawLine) {
@@ -678,10 +858,6 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
     // ------------------------------------------------------------------
 
     private void cancelTask() {
-        if (timeoutHandle != null) {
-            timeoutHandle.cancel(false);
-            timeoutHandle = null;
-        }
         RunGuard guard = activeGuard;
         activeGuard = null;
         if (guard != null) {
@@ -697,10 +873,10 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
 
     private void launch(byte[] code, String name, List<String> args) {
         cancelTask();
+        gpu.clearProgramOwned();
         int generation = ++runGeneration;
         RunGuard guard = new RunGuard(generation, () -> runGeneration);
         activeGuard = guard;
-        timedOut.set(false);
         busy = true;
         pendingSync = true;
 
@@ -716,6 +892,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         ComputerRuntime.ExecutionLimits limits =
                 ComputerRuntime.ExecutionLimits.pages(hardware().ramPages());
         final List<PeripheralDevice> peripherals = guestPeripherals();
+        final ExecutionSession launchSession = ensureSession();
         Future<?> future;
         try {
             future = PROGRAM_EXECUTOR.submit(() -> {
@@ -726,14 +903,13 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
                             terminal.write(text);
                             pendingSync = true;
                         }
-                    }, limits, guard, peripherals);
+                    }, limits, guard, peripherals, launchSession, gpu);
                 } catch (Throwable t) {
                     result = ComputerRuntime.RunResult.failure(
                             t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
                 }
                 final ComputerRuntime.RunResult finalResult = result;
-                boolean wasTimedOut = timedOut.get();
-                server.execute(() -> finishProgram(generation, name, finalResult, wasTimedOut, guard));
+                server.execute(() -> finishProgram(generation, name, finalResult, guard));
             });
         } catch (RejectedExecutionException e) {
             activeGuard = null;
@@ -744,23 +920,12 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         }
 
         runningTask = future;
-        timeoutHandle = TIMEOUT_SCHEDULER.schedule(() -> {
-            if (!future.isDone()) {
-                timedOut.set(true);
-                guard.cancel();
-                future.cancel(true);
-            }
-        }, MAX_PROGRAM_MILLIS, TimeUnit.MILLISECONDS);
     }
 
     private void finishProgram(int generation, String name, ComputerRuntime.RunResult result,
-                               boolean wasTimedOut, RunGuard guard) {
+                               RunGuard guard) {
         if (generation != runGeneration) {
             return;
-        }
-        if (timeoutHandle != null) {
-            timeoutHandle.cancel(false);
-            timeoutHandle = null;
         }
         runningTask = null;
         if (activeGuard == guard) {
@@ -770,7 +935,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         flushDirtyDrives();
         if (powered) {
             terminal.ensureNewline();
-            if (wasTimedOut || result.interrupted()) {
+            if (result.timedOut() || result.interrupted()) {
                 terminal.println(ModLang.tr("terminal.wasmtest.error.timeout", name));
             } else if (!result.ok()) {
                 String error = result.error() == null
@@ -811,6 +976,9 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         } else {
             filesystem.setCwd(filesystem.homePath());
         }
+        gpu.clear();
+        gpu.clearProgramOwned();
+        lastBroadcast = null;
         busy = false;
         pendingSync = false;
     }
@@ -820,6 +988,7 @@ public class ComputerCaseBlockEntity extends BlockEntity implements Container {
         flushDirtyDrives();
         runGeneration++;
         cancelTask();
+        closeSession();
         releasePeripherals();
         DriveStorage.releaseOwner(this);
         viewers.clear();

@@ -26,6 +26,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -78,6 +79,10 @@ import java.util.function.Consumer;
  * </ul>
  * WASI preview1 imports are available as well.
  *
+ * <p>Host ABI is additive on top of this v1 set; the contract and the complete list of
+ * {@code abi_version}, {@code clock_mono_ms}, {@code sys_power}, {@code ev_pull} and
+ * {@code *_ex} imports live in {@code docs/HOST_ABI.md}.</p>
+ *
  * <p>Every program runs with an explicit WASM memory page limit derived from installed
  * RAM and the server {@code maxRam} setting, and every host import is gated by a
  * {@link RunGuard} so cancelled runs cannot mutate shared state. All descriptors are
@@ -88,6 +93,8 @@ public final class ComputerRuntime {
     private static final int MAX_PRINT_LENGTH = 8192;
     private static final long PAGE_SIZE = 65536L;
     private static final int MAX_WASM_PAGES = 65536;
+    /** Bounded scratch size used when streaming fd reads/writes to guest memory. */
+    private static final int IO_CHUNK_BYTES = 64 * 1024;
     /** Maximum nesting depth for {@code sys_exec} (top-level program is depth 0). */
     public static final int MAX_EXEC_DEPTH = 4;
 
@@ -124,37 +131,45 @@ public final class ComputerRuntime {
         }
     }
 
-    public record RunResult(boolean ok, boolean interrupted, String error) {
+    public record RunResult(boolean ok, boolean interrupted, boolean timedOut, String error) {
         public static RunResult success() {
-            return new RunResult(true, false, null);
+            return new RunResult(true, false, false, null);
         }
 
         public static RunResult failure(String error) {
-            return new RunResult(false, false, error);
+            return new RunResult(false, false, false, error);
         }
 
         public static RunResult wasInterrupted() {
-            return new RunResult(false, true, "Execution interrupted");
+            return new RunResult(false, true, false, "Execution interrupted");
+        }
+
+        public static RunResult wasInterrupted(boolean timedOut) {
+            return new RunResult(false, true, timedOut,
+                    timedOut ? "Execution timed out" : "Execution interrupted");
         }
     }
 
     /** State shared by a top-level program and every nested {@code sys_exec} child. */
     private static final class ExecutionContext {
         final ComputerFilesystem filesystem;
-        final RunGuard guard;
         final ExecutionLimits limits;
         final Consumer<String> sink;
         final FdTable fds;
         final List<PeripheralDevice> devices;
+        final ExecutionSession session;
+        final GpuScreenBuffer screen;
 
-        ExecutionContext(ComputerFilesystem filesystem, RunGuard guard, ExecutionLimits limits,
-                         Consumer<String> sink, List<PeripheralDevice> devices) {
+        ExecutionContext(ComputerFilesystem filesystem, ExecutionLimits limits,
+                         Consumer<String> sink, List<PeripheralDevice> devices,
+                         ExecutionSession session, GpuScreenBuffer screen) {
             this.filesystem = filesystem;
-            this.guard = guard;
             this.limits = limits;
             this.sink = sink;
             this.fds = new FdTable(filesystem);
             this.devices = devices;
+            this.session = session;
+            this.screen = screen;
         }
     }
 
@@ -174,10 +189,40 @@ public final class ComputerRuntime {
     public static RunResult execute(String name, byte[] code, List<String> args, ComputerFilesystem filesystem,
                                     Consumer<String> output, ExecutionLimits limits, RunGuard guard,
                                     List<PeripheralDevice> extraDevices) {
+        return execute(name, code, args, filesystem, output, limits, guard, extraDevices, null);
+    }
+
+    /**
+     * Full entry point with an optional long-lived {@link ExecutionSession}. When no session is
+     * supplied a temporary one is created for this run and closed afterwards.
+     */
+    public static RunResult execute(String name, byte[] code, List<String> args, ComputerFilesystem filesystem,
+                                    Consumer<String> output, ExecutionLimits limits, RunGuard guard,
+                                    List<PeripheralDevice> extraDevices, ExecutionSession session) {
+        return execute(name, code, args, filesystem, output, limits, guard, extraDevices, session, null);
+    }
+
+    /**
+     * Full entry point with an optional long-lived {@link ExecutionSession} and an optional
+     * shared {@link GpuScreenBuffer} that backs the {@code env.gpu_*} primitives.
+     */
+    public static RunResult execute(String name, byte[] code, List<String> args, ComputerFilesystem filesystem,
+                                    Consumer<String> output, ExecutionLimits limits, RunGuard guard,
+                                    List<PeripheralDevice> extraDevices, ExecutionSession session,
+                                    GpuScreenBuffer screen) {
         final RunGuard runGuard = guard == null ? new RunGuard() : guard;
         final ExecutionLimits effectiveLimits = limits == null ? ExecutionLimits.defaults() : limits;
         final Consumer<String> sink = output == null ? text -> {
         } : output;
+        final ExecutionSession actualSession;
+        final boolean ownsSession;
+        if (session == null) {
+            actualSession = new ExecutionSession();
+            ownsSession = true;
+        } else {
+            actualSession = session;
+            ownsSession = false;
+        }
         List<PeripheralDevice> devices = new ArrayList<>();
         if (filesystem != null) {
             for (MountedDrive drive : filesystem.drives()) {
@@ -187,113 +232,125 @@ public final class ComputerRuntime {
         if (extraDevices != null) {
             devices.addAll(extraDevices);
         }
-        ExecutionContext context = new ExecutionContext(filesystem, runGuard, effectiveLimits, sink,
-                List.copyOf(devices));
+        final GpuScreenBuffer actualScreen = screen == null ? new GpuScreenBuffer() : screen;
+        ExecutionContext context = new ExecutionContext(filesystem, effectiveLimits, sink,
+                List.copyOf(devices), actualSession, actualScreen);
         try {
-            return executeInternal(name, code, args, context, 0);
+            return executeInternal(name, code, args, context, 0, runGuard);
         } finally {
             // Every descriptor is closed when the outermost run ends or is cancelled;
             // nested sys_exec children share this table and must not close it early.
             context.fds.closeAll();
+            if (ownsSession) {
+                actualSession.close();
+            }
         }
     }
 
     private static RunResult executeInternal(String name, byte[] code, List<String> args,
-                                             ExecutionContext context, int depth) {
+                                             ExecutionContext context, int depth, RunGuard runGuard) {
         if (code == null || code.length == 0) {
             return RunResult.failure("empty program");
         }
-        final RunGuard runGuard = context.guard;
+        final RunGuard guard = runGuard;
         final ExecutionLimits effectiveLimits = context.limits;
         final ComputerFilesystem filesystem = context.filesystem;
-        if (!runGuard.isActive()) {
-            return RunResult.wasInterrupted();
+        if (!guard.isActive()) {
+            return RunResult.wasInterrupted(guard.cancelReason() == RunGuard.CancelReason.TIMED_OUT);
         }
-        WasmModule module;
+        context.session.watchdog().register(guard, Thread.currentThread());
+        context.session.registerProcess(guard, Thread.currentThread());
         try {
-            byte[] wasm;
-            if (code.length >= 4 && code[0] == 0 && code[1] == 'a' && code[2] == 's' && code[3] == 'm') {
-                // Binary module: run by content, regardless of the file name/extension.
-                wasm = code;
-            } else {
-                // WAT text (including "(module ...)"): compile in memory, then run.
-                wasm = Wat2Wasm.parse(new String(code, StandardCharsets.UTF_8));
-            }
-            module = Parser.parse(wasm);
-        } catch (Throwable t) {
-            return RunResult.failure("compile error: " + shortMessage(t));
-        }
-        if (!runGuard.isActive()) {
-            return RunResult.wasInterrupted();
-        }
-
-        MemoryLimits enforcedLimits = enforceMemoryLimits(module, effectiveLimits);
-        if (enforcedLimits == null && !module.memorySection().isPresent()) {
-            // Module has no linear memory: nothing to cap, execution is still bounded elsewhere.
-        } else if (enforcedLimits == null) {
-            return RunResult.failure("memory limit exceeded");
-        }
-        if (module.memorySection().isPresent() && module.memorySection().get().memoryCount() > 0) {
-            int initial = module.memorySection().get().getMemory(0).limits().initialPages();
-            if (initial > effectiveLimits.maxMemoryPages()) {
-                return RunResult.failure("memory limit exceeded: program requires " + initial
-                        + " pages (" + (initial * PAGE_SIZE / 1024L) + " KiB), limit is "
-                        + effectiveLimits.maxMemoryPages() + " pages");
-            }
-        }
-
-        List<String> arguments = new ArrayList<>();
-        if (args == null || args.isEmpty()) {
-            arguments.add(name == null ? "program.wasm" : name);
-        } else {
-            arguments.addAll(args);
-        }
-
-        Consumer<String> guardedOutput = text -> runGuard.run(() -> context.sink.accept(text));
-        SinkOutputStream stdout = new SinkOutputStream(guardedOutput);
-        WasiOptions wasiOptions = WasiOptions.builder()
-                .withArguments(arguments)
-                .withStdout(stdout, false)
-                .withStderr(stdout, false)
-                .withThrowOnExit0(false)
-                .build();
-
-        final MemoryLimits limitsToApply = enforcedLimits;
-        final String instanceName = name == null ? "program" : name;
-        try (WasiPreview1 wasi = WasiPreview1.builder().withOptions(wasiOptions).build()) {
-            Store store = new Store();
-            store.addFunction(wasi.toHostFunctions());
-            store.addFunction(hostFunctions(context, guardedOutput, arguments, depth));
-            Instance instance = store.instantiate(instanceName, importValues -> {
-                Instance.Builder builder = Instance.builder(module).withImportValues(importValues);
-                if (limitsToApply != null) {
-                    builder.withMemoryLimits(limitsToApply);
+            WasmModule module;
+            try {
+                byte[] wasm;
+                if (code.length >= 4 && code[0] == 0 && code[1] == 'a' && code[2] == 's' && code[3] == 'm') {
+                    // Binary module: run by content, regardless of the file name/extension.
+                    wasm = code;
+                } else {
+                    // WAT text (including "(module ...)"): compile in memory, then run.
+                    wasm = Wat2Wasm.parse(new String(code, StandardCharsets.UTF_8));
                 }
-                return builder.build();
-            });
+                module = Parser.parse(wasm);
+            } catch (Throwable t) {
+                return RunResult.failure("compile error: " + shortMessage(t));
+            }
+            if (!guard.isActive()) {
+                return RunResult.wasInterrupted(guard.cancelReason() == RunGuard.CancelReason.TIMED_OUT);
+            }
 
-            runGuard.requireActive();
-            String exportName = selectExport(instance, module);
-            if (exportName == null) {
-                return RunResult.failure("no exported function _start, run or main found");
+            MemoryLimits enforcedLimits = enforceMemoryLimits(module, effectiveLimits);
+            if (enforcedLimits == null && !module.memorySection().isPresent()) {
+                // Module has no linear memory: nothing to cap, execution is still bounded elsewhere.
+            } else if (enforcedLimits == null) {
+                return RunResult.failure("memory limit exceeded");
             }
-            ExportFunction function = instance.export(exportName);
-            function.apply();
-            runGuard.requireActive();
-            return RunResult.success();
-        } catch (Throwable t) {
-            if (t instanceof WasiExitException exit) {
-                return exit.exitCode() == 0
-                        ? RunResult.success()
-                        : RunResult.failure("program exited with code " + exit.exitCode());
+            if (module.memorySection().isPresent() && module.memorySection().get().memoryCount() > 0) {
+                int initial = module.memorySection().get().getMemory(0).limits().initialPages();
+                if (initial > effectiveLimits.maxMemoryPages()) {
+                    return RunResult.failure("memory limit exceeded: program requires " + initial
+                            + " pages (" + (initial * PAGE_SIZE / 1024L) + " KiB), limit is "
+                            + effectiveLimits.maxMemoryPages() + " pages");
+                }
             }
-            if (t instanceof RunGuard.CancelledException || t instanceof ChicoryInterruptedException
-                    || Thread.currentThread().isInterrupted() || hasInterruptCause(t)) {
-                // Clear the interrupt flag so pooled worker threads stay usable.
-                Thread.interrupted();
-                return RunResult.wasInterrupted();
+
+            List<String> arguments = new ArrayList<>();
+            if (args == null || args.isEmpty()) {
+                arguments.add(name == null ? "program.wasm" : name);
+            } else {
+                arguments.addAll(args);
             }
-            return RunResult.failure(shortMessage(t));
+
+            Consumer<String> guardedOutput = text -> guard.run(() -> context.sink.accept(text));
+            SinkOutputStream stdout = new SinkOutputStream(guardedOutput);
+            WasiOptions wasiOptions = WasiOptions.builder()
+                    .withArguments(arguments)
+                    .withStdout(stdout, false)
+                    .withStderr(stdout, false)
+                    .withThrowOnExit0(false)
+                    .build();
+
+            final MemoryLimits limitsToApply = enforcedLimits;
+            final String instanceName = name == null ? "program" : name;
+            try (WasiPreview1 wasi = WasiPreview1.builder().withOptions(wasiOptions).build()) {
+                Store store = new Store();
+                store.addFunction(wasi.toHostFunctions());
+                store.addFunction(hostFunctions(context, guardedOutput, arguments, depth, guard));
+                Instance instance = store.instantiate(instanceName, importValues -> {
+                    Instance.Builder builder = Instance.builder(module).withImportValues(importValues);
+                    if (limitsToApply != null) {
+                        builder.withMemoryLimits(limitsToApply);
+                    }
+                    return builder.build();
+                });
+
+                guard.requireActive();
+                String exportName = selectExport(instance, module);
+                if (exportName == null) {
+                    return RunResult.failure("no exported function _start, run or main found");
+                }
+                ExportFunction function = instance.export(exportName);
+                function.apply();
+                guard.requireActive();
+                return RunResult.success();
+            } catch (Throwable t) {
+                if (t instanceof WasiExitException exit) {
+                    return exit.exitCode() == 0
+                            ? RunResult.success()
+                            : RunResult.failure("program exited with code " + exit.exitCode());
+                }
+                if (t instanceof RunGuard.CancelledException || t instanceof ChicoryInterruptedException
+                        || Thread.currentThread().isInterrupted() || hasInterruptCause(t)) {
+                    // Clear the interrupt flag so pooled worker threads stay usable.
+                    Thread.interrupted();
+                    return RunResult.wasInterrupted(guard.cancelReason() == RunGuard.CancelReason.TIMED_OUT);
+                }
+                return RunResult.failure(shortMessage(t));
+            }
+        } finally {
+            context.fds.closeOwnedBy(guard);
+            context.session.watchdog().unregister(guard);
+            context.session.unregisterProcess(guard);
         }
     }
 
@@ -330,15 +387,16 @@ public final class ComputerRuntime {
     }
 
     private static ImportFunction[] hostFunctions(ExecutionContext context, Consumer<String> output,
-                                                  List<String> arguments, int depth) {
+                                                  List<String> arguments, int depth, RunGuard guard) {
         ComputerFilesystem filesystem = context.filesystem;
-        RunGuard guard = context.guard;
         List<ValType> none = List.of();
         List<ValType> i32 = List.of(ValType.I32);
         List<ValType> i64 = List.of(ValType.I64);
+        List<ValType> p1 = List.of(ValType.I32);
         List<ValType> p2 = List.of(ValType.I32, ValType.I32);
         List<ValType> p3 = List.of(ValType.I32, ValType.I32, ValType.I32);
         List<ValType> p4 = List.of(ValType.I32, ValType.I32, ValType.I32, ValType.I32);
+        List<ValType> p5 = List.of(ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32);
         List<ValType> p6 = List.of(ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32);
 
         HostFunction print = host("print", p2, none, (instance, args) -> {
@@ -422,8 +480,8 @@ public final class ComputerRuntime {
             guard.requireActive();
             return guard.call(() -> {
                 String path = readString(instance, (int) args[0], (int) args[1]);
-                int fd = context.fds.open(path, (int) args[2]);
-                return new long[]{fd};
+                FdTable.OpenResult result = context.fds.openResultLegacy(path, (int) args[2], guard);
+                return new long[]{result.ok() ? result.fd() : -1};
             });
         });
 
@@ -533,7 +591,7 @@ public final class ComputerRuntime {
             return new long[]{System.currentTimeMillis()};
         });
 
-        HostFunction sleepMs = host("sleep_ms", i32, i32, (instance, args) -> {
+        HostFunction sleepMs = host("sleep_ms", p1, i32, (instance, args) -> {
             // Deliberately outside guard.call: holding the guard monitor here would block
             // the server thread's cancel() for the whole sleep. Instead, poll the guard
             // between short sleeps so cancellation wakes the guest promptly.
@@ -542,17 +600,27 @@ public final class ComputerRuntime {
             if (remaining < 0) {
                 return new long[]{-1};
             }
-            while (remaining > 0) {
-                long chunk = Math.min(10L, remaining);
-                try {
-                    Thread.sleep(chunk);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+            boolean blocking = remaining > 0;
+            if (blocking) {
+                context.session.watchdog().pause(guard);
+            }
+            try {
+                while (remaining > 0) {
+                    long chunk = Math.min(10L, remaining);
+                    try {
+                        Thread.sleep(chunk);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        guard.requireActive();
+                        throw new IllegalStateException("sleep interrupted", e);
+                    }
+                    remaining -= chunk;
                     guard.requireActive();
-                    throw new IllegalStateException("sleep interrupted", e);
                 }
-                remaining -= chunk;
-                guard.requireActive();
+            } finally {
+                if (blocking) {
+                    context.session.watchdog().resume(guard);
+                }
             }
             return new long[]{0};
         });
@@ -615,9 +683,9 @@ public final class ComputerRuntime {
                 return new long[]{-1};
             }
             // Run the child sequentially without holding the guard monitor, so cancelling
-            // this run from the server thread stays responsive; the child checks the same
-            // shared generation in its own host calls.
-            RunResult child = executeInternal(path, childCode, childArgs, context, depth + 1);
+            // this run from the server thread stays responsive. The child gets its own
+            // RunGuard so Ctrl+C can interrupt just the child.
+            RunResult child = executeChild(path, childCode, childArgs, context, depth, guard);
             if (child.interrupted()) {
                 guard.requireActive();
                 return new long[]{-1};
@@ -749,10 +817,772 @@ public final class ComputerRuntime {
             });
         });
 
+        // ---- Host ABI host imports (additive; every v1 import above stays untouched) ----
+
+        HostFunction abiVersion = host("abi_version", none, i32, (instance, args) -> {
+            guard.requireActive();
+            return new long[]{HostAbi.ABI_VERSION};
+        });
+
+        HostFunction clockMonoMs = host("clock_mono_ms", none, i64, (instance, args) -> {
+            guard.requireActive();
+            return new long[]{context.session.clockMonoMs()};
+        });
+
+        HostFunction sysPower = host("sys_power", p1, i32, (instance, args) -> {
+            guard.requireActive();
+            return new long[]{context.session.requestPower((int) args[0])};
+        });
+
+        HostFunction evPull = host("ev_pull", p3, i32, (instance, args) -> {
+            guard.requireActive();
+            int timeoutMs = (int) args[0];
+            int outPtr = (int) args[1];
+            int outCap = (int) args[2];
+            if (outCap < HostAbi.EVENT_HEADER_SIZE) {
+                return new long[]{HostAbi.EINVAL};
+            }
+            if (!rangeValid(instance, outPtr, outCap)) {
+                return new long[]{HostAbi.EFAULT};
+            }
+            boolean blocking = timeoutMs != 0;
+            if (blocking) {
+                context.session.watchdog().pause(guard);
+            }
+            try {
+                EventQueue.Pull pull = context.session.events().pull(
+                        timeoutMs, outCap, guard, context.session::consumeInterrupt);
+                if (pull.status() == EventQueue.PULL_EVENT) {
+                    instance.memory().write(outPtr, pull.data());
+                    return new long[]{pull.data().length};
+                }
+                if (pull.status() == EventQueue.PULL_TIMEOUT) {
+                    return new long[]{0};
+                }
+                return new long[]{pull.status() < 0 ? pull.status() : HostAbi.ERANGE};
+            } finally {
+                if (blocking) {
+                    context.session.watchdog().resume(guard);
+                }
+            }
+        });
+
+        HostFunction argvEx = host("argv_ex", p3, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int index = (int) args[0];
+                int outPtr = (int) args[1];
+                int outCap = (int) args[2];
+                if (index < 0 || index >= arguments.size()) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (outCap < 0) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (!rangeValid(instance, outPtr, outCap)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                byte[] bytes = arguments.get(index).getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > outCap) {
+                    return new long[]{HostAbi.ERANGE};
+                }
+                if (bytes.length > 0) {
+                    instance.memory().write(outPtr, bytes);
+                }
+                return new long[]{bytes.length};
+            });
+        });
+
+        HostFunction fsOpenEx = host("fs_open_ex", p3, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
+                if (path.error() != 0) {
+                    return new long[]{path.error()};
+                }
+                FdTable.OpenResult result = context.fds.openResultEx(path.value(), (int) args[2], guard);
+                return new long[]{result.ok() ? result.fd() : result.error().code()};
+            });
+        });
+
+        HostFunction fdReadEx = host("fd_read_ex", p3, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int fd = (int) args[0];
+                int outPtr = (int) args[1];
+                int len = (int) args[2];
+                if (len < 0) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (!rangeValid(instance, outPtr, len)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                if (len > HostAbi.MAX_IO_CHUNK_BYTES) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (len == 0) {
+                    FdTable.ReadIntoResult result = context.fds.readInto(fd, new byte[0], 0, 0);
+                    return new long[]{result.ok() ? 0 : result.error().code()};
+                }
+                byte[] buffer = new byte[Math.min(len, IO_CHUNK_BYTES)];
+                int total = 0;
+                while (total < len) {
+                    int want = Math.min(buffer.length, len - total);
+                    FdTable.ReadIntoResult result = context.fds.readInto(fd, buffer, 0, want);
+                    if (!result.ok()) {
+                        return new long[]{result.error().code()};
+                    }
+                    if (result.length() == 0) {
+                        break;
+                    }
+                    instance.memory().write(outPtr + total, buffer, 0, result.length());
+                    total += result.length();
+                    if (result.length() < want) {
+                        break;
+                    }
+                }
+                return new long[]{total};
+            });
+        });
+
+        HostFunction fdWriteEx = host("fd_write_ex", p3, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int fd = (int) args[0];
+                int dataPtr = (int) args[1];
+                int len = (int) args[2];
+                if (len < 0) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (!rangeValid(instance, dataPtr, len)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                if (len > HostAbi.MAX_IO_CHUNK_BYTES) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (len == 0) {
+                    FdTable.WriteResult result = context.fds.writeResult(fd, new byte[0]);
+                    return new long[]{result.ok() ? 0 : result.error().code()};
+                }
+                int total = 0;
+                while (total < len) {
+                    int want = Math.min(IO_CHUNK_BYTES, len - total);
+                    byte[] payload = instance.memory().readBytes(dataPtr + total, want);
+                    FdTable.WriteResult result = context.fds.writeResult(fd, payload);
+                    if (!result.ok()) {
+                        return new long[]{result.error().code()};
+                    }
+                    total += result.written();
+                    if (result.written() < want) {
+                        break;
+                    }
+                }
+                return new long[]{total};
+            });
+        });
+
+        HostFunction fsSeekEx = host("fs_seek_ex", p3, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                FdTable.SeekResult result =
+                        context.fds.seekResult((int) args[0], (int) args[1], (int) args[2]);
+                if (!result.ok()) {
+                    return new long[]{result.error().code()};
+                }
+                if (result.position() > Integer.MAX_VALUE) {
+                    return new long[]{HostAbi.EFBIG};
+                }
+                return new long[]{(int) result.position()};
+            });
+        });
+
+        HostFunction fdCloseEx = host("fd_close_ex", p1, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                FsError error = context.fds.closeResult((int) args[0]);
+                return new long[]{error == null ? 0 : error.code()};
+            });
+        });
+
+        HostFunction fsStatEx = host("fs_stat_ex", p4, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
+                if (path.error() != 0) {
+                    return new long[]{path.error()};
+                }
+                int outPtr = (int) args[2];
+                int outCap = (int) args[3];
+                if (outCap < HostAbi.STAT_SIZE) {
+                    return new long[]{HostAbi.ERANGE};
+                }
+                if (!rangeValid(instance, outPtr, HostAbi.STAT_SIZE)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                if (!filesystem.exists(path.value())) {
+                    return new long[]{HostAbi.ENOENT};
+                }
+                boolean directory = filesystem.isDirectory(path.value());
+                int size = directory ? 0 : filesystem.size(path.value());
+                boolean writable = filesystem.isWritable(path.value());
+                int flags = (directory ? HostAbi.STAT_FLAG_IS_DIR : 0)
+                        | (writable ? HostAbi.STAT_FLAG_WRITABLE : 0);
+                byte[] encoded = ByteBuffer.allocate(HostAbi.STAT_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .putLong(size)
+                        .putInt(flags)
+                        .putInt(0)
+                        .array();
+                instance.memory().write(outPtr, encoded);
+                return new long[]{0};
+            });
+        });
+
+        HostFunction fsReaddirEx = host("fs_readdir_ex", p4, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
+                if (path.error() != 0) {
+                    return new long[]{path.error()};
+                }
+                int outPtr = (int) args[2];
+                int outCap = (int) args[3];
+                if (outCap < 0) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (!rangeValid(instance, outPtr, outCap)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                if (!filesystem.exists(path.value())) {
+                    return new long[]{HostAbi.ENOENT};
+                }
+                if (!filesystem.isDirectory(path.value())) {
+                    return new long[]{HostAbi.ENOTDIR};
+                }
+                List<VirtualFileSystem.Entry> entries = filesystem.list(path.value());
+                if (entries == null) {
+                    return new long[]{HostAbi.ENOENT};
+                }
+                StringBuilder text = new StringBuilder();
+                for (VirtualFileSystem.Entry entry : entries) {
+                    text.append(entry.name());
+                    if (entry.directory()) {
+                        text.append('/');
+                    }
+                    text.append('\n');
+                }
+                byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > outCap) {
+                    return new long[]{HostAbi.ERANGE};
+                }
+                if (bytes.length > 0) {
+                    instance.memory().write(outPtr, bytes);
+                }
+                return new long[]{bytes.length};
+            });
+        });
+
+        HostFunction fsMkdirEx = host("fs_mkdir_ex", p2, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
+                if (path.error() != 0) {
+                    return new long[]{path.error()};
+                }
+                FsError error = filesystem.mkdirResult(path.value(), false);
+                return new long[]{error == null ? 0 : error.code()};
+            });
+        });
+
+        HostFunction fsUnlinkEx = host("fs_unlink_ex", p2, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
+                if (path.error() != 0) {
+                    return new long[]{path.error()};
+                }
+                FsError error = filesystem.deleteResult(path.value(), false);
+                return new long[]{error == null ? 0 : error.code()};
+            });
+        });
+
+        HostFunction fsRenameEx = host("fs_rename_ex", p4, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                GuestString source = readPathString(instance, (int) args[0], (int) args[1]);
+                if (source.error() != 0) {
+                    return new long[]{source.error()};
+                }
+                GuestString destination = readPathString(instance, (int) args[2], (int) args[3]);
+                if (destination.error() != 0) {
+                    return new long[]{destination.error()};
+                }
+                FsError error = filesystem.moveResult(source.value(), destination.value());
+                return new long[]{error == null ? 0 : error.code()};
+            });
+        });
+
+        HostFunction cwdGetEx = host("cwd_get_ex", p2, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int outPtr = (int) args[0];
+                int outCap = (int) args[1];
+                if (outCap < 0) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (!rangeValid(instance, outPtr, outCap)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                byte[] bytes = filesystem.cwd().getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > outCap) {
+                    return new long[]{HostAbi.ERANGE};
+                }
+                if (bytes.length > 0) {
+                    instance.memory().write(outPtr, bytes);
+                }
+                return new long[]{bytes.length};
+            });
+        });
+
+        HostFunction cwdSetEx = host("cwd_set_ex", p2, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                GuestString path = readPathString(instance, (int) args[0], (int) args[1]);
+                if (path.error() != 0) {
+                    return new long[]{path.error()};
+                }
+                FsError error = filesystem.changeCwdResult(path.value());
+                return new long[]{error == null ? 0 : error.code()};
+            });
+        });
+
+        HostFunction sysExecEx = host("sys_exec_ex", p4, i32, (instance, args) -> {
+            guard.requireActive();
+            if (depth >= MAX_EXEC_DEPTH) {
+                return new long[]{HostAbi.E2BIG};
+            }
+            GuestString path = guard.call(() -> readPathString(instance, (int) args[0], (int) args[1]));
+            if (path.error() != 0) {
+                return new long[]{path.error()};
+            }
+            int argvPtr = (int) args[2];
+            int argCount = (int) args[3];
+            if (argCount < 0) {
+                return new long[]{HostAbi.EINVAL};
+            }
+            if (argCount > HostAbi.MAX_ARGC) {
+                return new long[]{HostAbi.E2BIG};
+            }
+            List<String> childArgs = new ArrayList<>();
+            if (argCount > 0) {
+                GuestArgList parsed = guard.call(() -> readArgv(instance, argvPtr, argCount));
+                if (parsed.error() != 0) {
+                    return new long[]{parsed.error()};
+                }
+                childArgs.addAll(parsed.args());
+            }
+            if (childArgs.isEmpty()) {
+                childArgs.add(path.value());
+            }
+            byte[] childCode = guard.call(() -> filesystem.readFileOrRom(path.value()));
+            if (childCode == null) {
+                return new long[]{HostAbi.ENOENT};
+            }
+            RunResult child = executeChild(path.value(), childCode, childArgs, context, depth, guard);
+            if (!guard.isActive()) {
+                guard.requireActive();
+            }
+            if (child.interrupted()) {
+                return new long[]{child.timedOut() ? HostAbi.ETIMEDOUT : HostAbi.EINTR};
+            }
+            return new long[]{child.ok() ? 0 : HostAbi.EIO};
+        });
+
+        HostFunction sysCompileWatEx = host("sys_compile_wat_ex", p6, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                GuestString source = readPathString(instance, (int) args[0], (int) args[1]);
+                if (source.error() != 0) {
+                    return new long[]{source.error()};
+                }
+                GuestString destination = readPathString(instance, (int) args[2], (int) args[3]);
+                if (destination.error() != 0) {
+                    return new long[]{destination.error()};
+                }
+                int errPtr = (int) args[4];
+                int errCap = (int) args[5];
+                if (errCap < 0) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (errCap > 0 && !rangeValid(instance, errPtr, errCap)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                byte[] sourceBytes = filesystem.readFileOrRom(source.value());
+                if (sourceBytes == null) {
+                    writeErrorText(instance, errPtr, errCap, "not found: " + source.value());
+                    return new long[]{HostAbi.ENOENT};
+                }
+                if (sourceBytes.length > VirtualFileSystem.MAX_FILE_SIZE) {
+                    writeErrorText(instance, errPtr, errCap,
+                            "source too large (max " + VirtualFileSystem.MAX_FILE_SIZE + " bytes)");
+                    return new long[]{HostAbi.EFBIG};
+                }
+                byte[] wasm;
+                try {
+                    wasm = Wat2Wasm.parse(new String(sourceBytes, StandardCharsets.UTF_8));
+                } catch (Throwable t) {
+                    writeErrorText(instance, errPtr, errCap, shortMessage(t));
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (wasm.length > VirtualFileSystem.MAX_FILE_SIZE) {
+                    writeErrorText(instance, errPtr, errCap,
+                            "compiled module too large (max " + VirtualFileSystem.MAX_FILE_SIZE + " bytes)");
+                    return new long[]{HostAbi.EFBIG};
+                }
+                FsError error = filesystem.writeFileResult(destination.value(), wasm);
+                if (error != null) {
+                    writeErrorText(instance, errPtr, errCap, error.message());
+                    return new long[]{error.code()};
+                }
+                return new long[]{0};
+            });
+        });
+
+        HostFunction devInfoEx = host("dev_info_ex", p3, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int slot = (int) args[0];
+                int outPtr = (int) args[1];
+                int outCap = (int) args[2];
+                if (outCap < HostAbi.DEV_INFO_SIZE) {
+                    return new long[]{HostAbi.ERANGE};
+                }
+                if (!rangeValid(instance, outPtr, HostAbi.DEV_INFO_SIZE)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                PeripheralDevice device = slot >= 0 && slot < context.devices.size()
+                        ? context.devices.get(slot) : null;
+                if (device == null) {
+                    return new long[]{HostAbi.ENODEV};
+                }
+                String name = device.name() == null ? "" : device.name();
+                byte[] nameBytes = EditorLimits.truncateUtf8(name, HostAbi.DEV_INFO_NAME_MAX)
+                        .getBytes(StandardCharsets.UTF_8);
+                ByteBuffer buffer = ByteBuffer.allocate(HostAbi.DEV_INFO_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+                buffer.putInt(device.typeId());
+                buffer.putInt(device.abiVersion());
+                buffer.putInt(device.status());
+                buffer.putInt(nameBytes.length);
+                buffer.put(nameBytes);
+                instance.memory().write(outPtr, buffer.array());
+                return new long[]{0};
+            });
+        });
+
+        HostFunction devIoctlEx = host("dev_ioctl_ex", p6, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int slot = (int) args[0];
+                int cmd = (int) args[1];
+                int reqPtr = (int) args[2];
+                int reqLen = (int) args[3];
+                int respPtr = (int) args[4];
+                int respCap = (int) args[5];
+                if (reqLen < 0 || respCap < 0 || respCap > EditorLimits.MAX_BYTES) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (!rangeValid(instance, reqPtr, reqLen)
+                        || !rangeValid(instance, respPtr, respCap)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                PeripheralDevice device = slot >= 0 && slot < context.devices.size()
+                        ? context.devices.get(slot) : null;
+                if (device == null) {
+                    return new long[]{HostAbi.ENODEV};
+                }
+                byte[] request = reqLen == 0 ? new byte[0] : instance.memory().readBytes(reqPtr, reqLen);
+                byte[] response = new byte[respCap];
+                int len = device.ioctl(cmd, request, response);
+                if (len < 0) {
+                    return new long[]{mapDeviceError(len)};
+                }
+                if (len > respCap) {
+                    return new long[]{HostAbi.ERANGE};
+                }
+                if (len > 0) {
+                    instance.memory().write(respPtr, Arrays.copyOf(response, len));
+                }
+                return new long[]{len};
+            });
+        });
+
+        HostFunction devPollEx = host("dev_poll_ex", p3, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int slot = (int) args[0];
+                int outPtr = (int) args[1];
+                int outCap = (int) args[2];
+                if (outCap < 0 || outCap > EditorLimits.MAX_BYTES) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (!rangeValid(instance, outPtr, outCap)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                PeripheralDevice device = slot >= 0 && slot < context.devices.size()
+                        ? context.devices.get(slot) : null;
+                if (device == null) {
+                    return new long[]{HostAbi.ENODEV};
+                }
+                byte[] buffer = new byte[outCap];
+                int len = device.poll(buffer);
+                if (len < 0) {
+                    return new long[]{mapDeviceError(len)};
+                }
+                if (len > outCap) {
+                    return new long[]{HostAbi.ERANGE};
+                }
+                if (len > 0) {
+                    instance.memory().write(outPtr, Arrays.copyOf(buffer, len));
+                }
+                return new long[]{len};
+            });
+        });
+
+        // ---- GPU cell-screen primitives ----
+
+        HostFunction gpuSize = host("gpu_size", none, i32, (instance, args) -> {
+            guard.requireActive();
+            return new long[]{context.screen.packedSize()};
+        });
+
+        HostFunction gpuSetFg = host("gpu_set_fg", p1, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                context.screen.setForeground((int) args[0]);
+                context.screen.markProgramOwned();
+                return new long[]{0};
+            });
+        });
+
+        HostFunction gpuSetBg = host("gpu_set_bg", p1, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                context.screen.setBackground((int) args[0]);
+                context.screen.markProgramOwned();
+                return new long[]{0};
+            });
+        });
+
+        HostFunction gpuSetText = host("gpu_set_text", p4, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int x = (int) args[0];
+                int y = (int) args[1];
+                int ptr = (int) args[2];
+                int len = (int) args[3];
+                if (len < 0) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                if (!rangeValid(instance, ptr, len)) {
+                    return new long[]{HostAbi.EFAULT};
+                }
+                if (len > GpuScreenBuffer.MAX_TEXT_BYTES) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                String text;
+                try {
+                    text = EditorLimits.decodeStrictUtf8(
+                            len == 0 ? new byte[0] : instance.memory().readBytes(ptr, len));
+                } catch (CharacterCodingException e) {
+                    return new long[]{HostAbi.EINVAL};
+                }
+                int written = context.screen.setText(x, y, text);
+                if (written >= 0) {
+                    context.screen.markProgramOwned();
+                }
+                return new long[]{written};
+            });
+        });
+
+        HostFunction gpuFill = host("gpu_fill", p5, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int status = context.screen.fill((int) args[0], (int) args[1],
+                        (int) args[2], (int) args[3], (int) args[4]);
+                if (status == 0) {
+                    context.screen.markProgramOwned();
+                }
+                return new long[]{status};
+            });
+        });
+
+        HostFunction gpuCopy = host("gpu_copy", p6, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int status = context.screen.copy((int) args[0], (int) args[1],
+                        (int) args[2], (int) args[3], (int) args[4], (int) args[5]);
+                if (status == 0) {
+                    context.screen.markProgramOwned();
+                }
+                return new long[]{status};
+            });
+        });
+
+        HostFunction gpuSetCursor = host("gpu_set_cursor", p3, i32, (instance, args) -> {
+            guard.requireActive();
+            return guard.call(() -> {
+                int status = context.screen.setCursor((int) args[0], (int) args[1],
+                        ((int) args[2]) != 0);
+                if (status == 0) {
+                    context.screen.markProgramOwned();
+                }
+                return new long[]{status};
+            });
+        });
+
         return new ImportFunction[]{print, argc, argv, fsRead, fsWrite, fsCount, fsList,
                 fsOpen, fdRead, fdWrite, fsSeek, fdClose, fsStat, fsReaddir, fsMkdir, fsUnlink,
                 fsRename, clockMs, sleepMs, cwdGet, cwdSet, sysExec, sysCompileWat,
-                devCount, devInfo, devIoctl, devPoll};
+                devCount, devInfo, devIoctl, devPoll,
+                abiVersion, clockMonoMs, sysPower, evPull, argvEx, fsOpenEx, fdReadEx, fdWriteEx,
+                fsSeekEx, fdCloseEx, fsStatEx, fsReaddirEx, fsMkdirEx, fsUnlinkEx, fsRenameEx,
+                cwdGetEx, cwdSetEx, sysExecEx, sysCompileWatEx, devInfoEx, devIoctlEx, devPollEx,
+                gpuSize, gpuSetFg, gpuSetBg, gpuSetText, gpuFill, gpuCopy, gpuSetCursor};
+    }
+
+    private record GuestString(String value, int error) {
+    }
+
+    private record GuestArgList(List<String> args, int error) {
+    }
+
+    /**
+     * Runs a nested {@code sys_exec} child with its own {@link RunGuard}. The parent's spin
+     * budget is paused/reset while it waits, and the child is registered in the session so
+     * Ctrl+C can interrupt just the child.
+     */
+    private static RunResult executeChild(String name, byte[] code, List<String> args,
+                                           ExecutionContext context, int depth, RunGuard parentGuard) {
+        RunGuard childGuard = parentGuard.newChild();
+        context.session.watchdog().pause(parentGuard);
+        parentGuard.setActiveChild(childGuard);
+        try {
+            return executeInternal(name, code, args, context, depth + 1, childGuard);
+        } finally {
+            parentGuard.clearActiveChild(childGuard);
+            // Waiting for a child must not drain the parent's spin budget: otherwise a
+            // parent could burn 4.9 s, spawn a child, and get a fresh 5 s budget back.
+            context.session.watchdog().resumeKeepingBudget(parentGuard);
+        }
+    }
+
+    private static int mapDeviceError(int code) {
+        if (HostAbi.isHostErrno(code)) {
+            // The -100..-199 block is reserved for host errno values; a device returning
+            // something in that range is a protocol violation, so do not let it spoof ENOENT etc.
+            return HostAbi.EIO;
+        }
+        return switch (code) {
+            case PeripheralDevice.ERR_NO_DEVICE -> HostAbi.ENODEV;
+            case PeripheralDevice.ERR_UNSUPPORTED -> HostAbi.ENOSYS;
+            case PeripheralDevice.ERR_BUFFER_TOO_SMALL -> HostAbi.ERANGE;
+            case PeripheralDevice.ERR_INVALID_ARG -> HostAbi.EINVAL;
+            default -> code;
+        };
+    }
+
+    private static boolean rangeValid(Instance instance, int ptr, int len) {
+        if (ptr < 0 || len < 0) {
+            return false;
+        }
+        return (long) ptr + (long) len <= memorySize(instance);
+    }
+
+    private static GuestString readPathString(Instance instance, int ptr, int len) {
+        if (len <= 0) {
+            return new GuestString(null, HostAbi.EINVAL);
+        }
+        if (!rangeValid(instance, ptr, len)) {
+            return new GuestString(null, HostAbi.EFAULT);
+        }
+        if (len > HostAbi.MAX_PATH_BYTES) {
+            return new GuestString(null, HostAbi.ENAMETOOLONG);
+        }
+        try {
+            String text = EditorLimits.decodeStrictUtf8(instance.memory().readBytes(ptr, len));
+            if (text.indexOf('\0') >= 0) {
+                return new GuestString(null, HostAbi.EINVAL);
+            }
+            return new GuestString(text, 0);
+        } catch (CharacterCodingException e) {
+            return new GuestString(null, HostAbi.EINVAL);
+        }
+    }
+
+    private static GuestArgList readArgv(Instance instance, int argvPtr, int argc) {
+        if (!rangeValid(instance, argvPtr, argc * 4)) {
+            return new GuestArgList(List.of(), HostAbi.EFAULT);
+        }
+        List<String> result = new ArrayList<>(argc);
+        int totalBytes = 0;
+        for (int i = 0; i < argc; i++) {
+            int strPtr = (int) readI32(instance, argvPtr + i * 4);
+            if (strPtr <= 0) {
+                return new GuestArgList(List.of(), HostAbi.EFAULT);
+            }
+            GuestString arg = readGuestCString(instance, strPtr, HostAbi.MAX_ARGV_BYTES);
+            if (arg.error() != 0) {
+                return new GuestArgList(List.of(), arg.error());
+            }
+            totalBytes += arg.value().getBytes(StandardCharsets.UTF_8).length;
+            if (totalBytes > HostAbi.MAX_ARGV_BYTES) {
+                return new GuestArgList(List.of(), HostAbi.E2BIG);
+            }
+            result.add(arg.value());
+        }
+        return new GuestArgList(result, 0);
+    }
+
+    private static GuestString readGuestCString(Instance instance, int ptr, int maxBytes) {
+        long size = memorySize(instance);
+        if (ptr <= 0 || ptr >= size) {
+            return new GuestString(null, HostAbi.EFAULT);
+        }
+        long available = size - ptr;
+        int max = (int) Math.min(available, (long) maxBytes + 1L);
+        byte[] bytes = instance.memory().readBytes(ptr, max);
+        int end = 0;
+        while (end < bytes.length && bytes[end] != 0) {
+            end++;
+        }
+        if (end >= bytes.length) {
+            // Ran out of readable memory before finding a terminator: only a full
+            // maxBytes+1 window without NUL is a length violation (E2BIG).
+            if (available <= maxBytes) {
+                return new GuestString(null, HostAbi.EFAULT);
+            }
+            return new GuestString(null, HostAbi.E2BIG);
+        }
+        if (end > maxBytes) {
+            return new GuestString(null, HostAbi.E2BIG);
+        }
+        try {
+            return new GuestString(EditorLimits.decodeStrictUtf8(Arrays.copyOf(bytes, end)), 0);
+        } catch (CharacterCodingException e) {
+            return new GuestString(null, HostAbi.EINVAL);
+        }
+    }
+
+    private static void writeErrorText(Instance instance, int ptr, int cap, String message) {
+        if (cap <= 0) {
+            return;
+        }
+        String safe = EditorLimits.truncateUtf8(message == null ? "" : message, cap - 1);
+        byte[] bytes = safe.getBytes(StandardCharsets.UTF_8);
+        byte[] terminated = new byte[bytes.length + 1];
+        System.arraycopy(bytes, 0, terminated, 0, bytes.length);
+        instance.memory().write(ptr, terminated);
     }
 
     private static String selectExport(Instance instance, WasmModule module) {

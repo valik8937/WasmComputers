@@ -1,11 +1,12 @@
 package com.example.wasmtest.client;
 
 import com.example.wasmtest.computer.EditorLimits;
+import com.example.wasmtest.computer.GpuScreenBuffer;
 import com.example.wasmtest.computer.TerminalMenu;
 import com.example.wasmtest.computer.VirtualFileSystem;
 import com.example.wasmtest.i18n.ModLang;
 import com.example.wasmtest.network.ModNetwork;
-import com.example.wasmtest.network.TerminalInputPacket;
+import com.example.wasmtest.network.TerminalRawInputPacket;
 import com.example.wasmtest.network.TerminalSaveProgramPacket;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
@@ -16,20 +17,18 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.MenuAccess;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
-import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.Inventory;
 import org.lwjgl.glfw.GLFW;
 
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.List;
 import java.util.UUID;
 
 /**
- * Full-screen WASM-OS terminal opened from a Monitor block. Contains a built-in text/WAT
- * editor (F4 or the {@code micro} shell command) that saves files into the computer's
- * mounted filesystems, mouse text selection with Ctrl+C clipboard copy, prompt history
- * and scrolling.
+ * Full-screen WASM-OS terminal opened from a Monitor block.
+ *
+ * <p>The client only renders the server's cell matrix and cursor and sends raw input
+ * events (key down, character, paste, scroll, resize, interrupt). All input editing and
+ * output are owned by the WASM guest; the built-in text/WAT editor remains a local modal
+ * overlay. Mouse selection is client-side and survives screen updates.</p>
  */
 public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
     private static final int BG_COLOR = 0xE80A0F13;
@@ -39,41 +38,36 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
     private static final int ECHO_COLOR = 0xFF7CFC9A;
     private static final int ERROR_COLOR = 0xFFFF6B6B;
     private static final int BUSY_COLOR = 0xFFFFD166;
-    private static final int EDITOR_COLOR = 0xFF6FD6E0;
     private static final int DIM_COLOR = 0xFF8A949E;
     private static final int TITLE_COLOR = 0xFF7FE7F2;
     private static final int SELECTION_COLOR = 0x9950A0FF;
-    private static final int MAX_INPUT_LENGTH = 300;
-    private static final int MAX_HISTORY = 100;
+    private static final int LINE_HEIGHT = 10;
+    private static final int FRAME_MARGIN = 14;
+    private static final int FRAME_TOP = 10;
+    private static final int GRID_INSET_X = 8;
+    private static final int GRID_TOP_OFFSET = 21;
+    private static final int GRID_BOTTOM_INSET = 6;
 
     private final TerminalMenu menu;
     private final BlockPos casePos;
-
-    private String input = "";
-    private int cursor = 0;
-    private int scrollOffset = 0;
-    private int maxScroll = 0;
-    private final List<String> history = new ArrayList<>();
-    private int historyIndex = -1;
-    private String historyDraft = "";
-
-    private long cachedVersion = -1L;
-    private int cachedWidth = -1;
-    private List<WrappedLine> wrappedLines = List.of();
+    private final String[] asciiGlyphs = new String[128];
     private final int[] asciiWidths = new int[128];
+    private final int[] rowX = new int[GpuScreenBuffer.MAX_WIDTH + 1];
 
-    // Last rendered transcript layout, used to map mouse coordinates to characters.
-    private int lastTextLeft;
-    private int lastTextRight;
-    private int lastTextTop;
-    private int lastTextBottom;
-    private int lastListStart;
-    private int lastVisibleCount;
+    // Last rendered cell-grid layout, used to map mouse coordinates to cells.
+    private int lastGridLeft;
+    private int lastGridTop;
+    private int lastColumns;
+    private int lastRows;
+
     private boolean draggingSelection;
-    private int selectionAnchorLine = -1;
-    private int selectionAnchorChar;
-    private int selectionEndLine = -1;
-    private int selectionEndChar;
+    private int selectionAnchorCol = -1;
+    private int selectionAnchorRow = -1;
+    private int selectionEndCol = -1;
+    private int selectionEndRow = -1;
+
+    private int requestedColumns = -1;
+    private int requestedRows = -1;
 
     private boolean editorOpen;
     private EditBox fileNameBox;
@@ -91,14 +85,10 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
     private boolean editorReadOnly;
     private boolean updatingCodeBox;
 
-    private record WrappedLine(String text, int color, int sourceLine) {
-    }
-
     public TerminalScreen(TerminalMenu menu, Inventory inventory, Component title) {
         super(title);
         this.menu = menu;
         this.casePos = menu.getCasePos();
-        Arrays.fill(this.asciiWidths, -1);
     }
 
     @Override
@@ -128,6 +118,28 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
             this.editorOpen = false;
             openEditorPanel();
         }
+        requestGridSize();
+    }
+
+    private int nominalCellWidth() {
+        return Math.max(4, this.font.width("M"));
+    }
+
+    private void requestGridSize() {
+        int cellWidth = nominalCellWidth();
+        int gridLeft = FRAME_MARGIN + GRID_INSET_X;
+        int gridRight = this.width - FRAME_MARGIN - GRID_INSET_X;
+        int gridTop = FRAME_TOP + GRID_TOP_OFFSET;
+        int gridBottom = this.height - FRAME_TOP - GRID_BOTTOM_INSET;
+        int columns = Math.max(GpuScreenBuffer.MIN_WIDTH, Math.min(GpuScreenBuffer.MAX_WIDTH,
+                Math.max(1, (gridRight - gridLeft) / Math.max(1, cellWidth))));
+        int rows = Math.max(GpuScreenBuffer.MIN_HEIGHT, Math.min(GpuScreenBuffer.MAX_HEIGHT,
+                Math.max(1, (gridBottom - gridTop) / LINE_HEIGHT)));
+        if (columns != requestedColumns || rows != requestedRows) {
+            requestedColumns = columns;
+            requestedRows = rows;
+            ModNetwork.sendToServer(TerminalRawInputPacket.resize(this.menu.containerId, columns, rows));
+        }
     }
 
     @Override
@@ -142,10 +154,10 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
     }
 
     private void drawTerminal(GuiGraphics graphics, ClientTerminalState.State state) {
-        int left = 14;
-        int top = 10;
-        int right = this.width - 14;
-        int bottom = this.height - 10;
+        int left = FRAME_MARGIN;
+        int top = FRAME_TOP;
+        int right = this.width - FRAME_MARGIN;
+        int bottom = this.height - FRAME_TOP;
         graphics.fill(left, top, right, bottom, BG_COLOR);
         graphics.fill(left, top, right, top + 1, BORDER_COLOR);
         graphics.fill(left, bottom - 1, right, bottom, BORDER_COLOR);
@@ -161,18 +173,6 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
         graphics.drawString(this.font, status, right - 8 - this.font.width(status), top + 4, statusColor, false);
         graphics.fill(left + 6, top + 15, right - 6, top + 16, SEPARATOR_COLOR);
 
-        // Footer
-        int footerY = bottom - 16;
-        graphics.fill(left + 6, footerY, right - 6, footerY + 1, SEPARATOR_COLOR);
-        String hint = Component.translatable("gui.wasmtest.terminal.footer").getString();
-        graphics.drawString(this.font, hint, left + 8, footerY + 5, DIM_COLOR, false);
-        String storage = state.capacityBytes() > 0
-                ? Component.translatable("gui.wasmtest.terminal.disk", state.usedBytes(), state.capacityBytes()).getString()
-                : Component.translatable("gui.wasmtest.terminal.no_storage").getString();
-        if (this.font.width(hint) + this.font.width(storage) + 20 < right - left) {
-            graphics.drawString(this.font, storage, right - 8 - this.font.width(storage), footerY + 5, DIM_COLOR, false);
-        }
-
         if (!state.powered()) {
             String off = Component.translatable("gui.wasmtest.terminal.off").getString();
             String offHint = Component.translatable("gui.wasmtest.terminal.off_hint").getString();
@@ -180,217 +180,232 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
             int midY = (top + bottom) / 2;
             graphics.drawCenteredString(this.font, off, midX, midY - 12, ERROR_COLOR);
             graphics.drawCenteredString(this.font, offHint, midX, midY + 2, DIM_COLOR);
-            this.lastVisibleCount = 0;
+            this.lastColumns = 0;
+            this.lastRows = 0;
             return;
         }
 
-        int textLeft = left + 8;
-        int textRight = right - 8;
-        int textTop = top + 21;
-        int promptY = footerY - 12;
-        int textBottom = promptY - 4;
-        int availableLines = Math.max(1, (textBottom - textTop) / 10);
-        int textWidth = Math.max(20, textRight - textLeft);
-
-        if (this.cachedVersion != state.version() || this.cachedWidth != textWidth) {
-            rebuildWrapped(state.lines(), textWidth);
-            this.cachedVersion = state.version();
-            this.cachedWidth = textWidth;
-            clearSelection();
+        int gridLeft = FRAME_MARGIN + GRID_INSET_X;
+        int gridTop = FRAME_TOP + GRID_TOP_OFFSET;
+        int gridRight = this.width - FRAME_MARGIN - GRID_INSET_X;
+        int gridBottom = this.height - FRAME_TOP - GRID_BOTTOM_INSET;
+        int cellHeight = LINE_HEIGHT;
+        int nominalWidth = nominalCellWidth();
+        int columns = state.width();
+        int rows = state.height();
+        int visibleColumns = Math.min(columns, Math.max(0, (gridRight - gridLeft) / Math.max(1, nominalWidth)));
+        int visibleRows = Math.min(rows, Math.max(0, (gridBottom - gridTop) / cellHeight));
+        this.lastGridLeft = gridLeft;
+        this.lastGridTop = gridTop;
+        this.lastColumns = visibleColumns;
+        this.lastRows = visibleRows;
+        if (visibleColumns <= 0 || visibleRows <= 0) {
+            return;
         }
-        this.maxScroll = Math.max(0, this.wrappedLines.size() - availableLines);
-        this.scrollOffset = Mth.clamp(this.scrollOffset, 0, this.maxScroll);
 
-        int start = Math.max(0, this.wrappedLines.size() - availableLines - this.scrollOffset);
-        int visibleCount = Math.min(availableLines, Math.max(0, this.wrappedLines.size() - start));
-        this.lastTextLeft = textLeft;
-        this.lastTextRight = textRight;
-        this.lastTextTop = textTop;
-        this.lastTextBottom = textBottom;
-        this.lastListStart = start;
-        this.lastVisibleCount = visibleCount;
-
-        int[] selection = orderedSelection();
-        if (textBottom > textTop) {
-            graphics.enableScissor(textLeft, textTop, textRight, textBottom);
-            for (int i = 0; i < visibleCount; i++) {
-                int lineIndex = start + i;
-                WrappedLine line = this.wrappedLines.get(lineIndex);
-                int y = textTop + i * 10;
-                if (selection != null && lineIndex >= selection[0] && lineIndex <= selection[2]) {
-                    String text = line.text();
-                    int from = lineIndex == selection[0] ? Math.min(selection[1], text.length()) : 0;
-                    int to = lineIndex == selection[2] ? Math.min(selection[3], text.length()) : text.length();
-                    if (from < to) {
-                        int x1 = textLeft + this.font.width(text.substring(0, from));
-                        int x2 = textLeft + this.font.width(text.substring(0, to));
-                        graphics.fill(x1, y - 1, x2, y + 9, SELECTION_COLOR);
-                    }
-                }
-                graphics.drawString(this.font, line.text(), textLeft, y, line.color(), false);
+        int[] selection = orderedSelection(visibleColumns, visibleRows);
+        graphics.enableScissor(gridLeft, gridTop, gridRight, gridBottom);
+        int cursorPixelX = -1;
+        for (int row = 0; row < visibleRows; row++) {
+            int y = gridTop + row * cellHeight;
+            int x = gridLeft;
+            for (int col = 0; col < visibleColumns; col++) {
+                this.rowX[col] = x;
+                int codepoint = state.codepointAt(col, row);
+                x += glyphWidth(codepoint == 0 ? GpuScreenBuffer.SPACE : codepoint);
             }
-            graphics.disableScissor();
-        }
-
-        // Prompt line with the server-side working directory.
-        String prompt = buildPrompt(state.cwd(), textRight - textLeft);
-        int promptX = left + 8;
-        int inputX = promptX + this.font.width(prompt);
-        int inputWidth = Math.max(0, textRight - inputX);
-        int visibleStart = 0;
-        while (visibleStart < this.cursor
-                && this.font.width(this.input.substring(visibleStart, this.cursor)) > inputWidth) {
-            visibleStart++;
-        }
-        graphics.enableScissor(left + 6, promptY - 2, right - 6, promptY + 10);
-        graphics.drawString(this.font, prompt, promptX, promptY, ECHO_COLOR, false);
-        graphics.drawString(this.font, this.input.substring(visibleStart), inputX, promptY, TEXT_COLOR, false);
-        int cursorX = inputX + this.font.width(this.input.substring(visibleStart, this.cursor));
-        if ((System.currentTimeMillis() / 500L) % 2L == 0L) {
-            graphics.fill(cursorX, promptY, cursorX + 1, promptY + 9, TITLE_COLOR);
+            this.rowX[visibleColumns] = x;
+            if (row == state.cursorY() && state.cursorX() >= 0
+                    && state.cursorX() < visibleColumns) {
+                cursorPixelX = this.rowX[state.cursorX()];
+            }
+            // Background runs sized by natural glyph widths.
+            int column = 0;
+            while (column < visibleColumns) {
+                int background = state.backgroundAt(column, row);
+                int runStart = column;
+                column++;
+                while (column < visibleColumns && state.backgroundAt(column, row) == background) {
+                    column++;
+                }
+                graphics.fill(this.rowX[runStart], y, this.rowX[column], y + cellHeight, background);
+            }
+            // Selection highlight (independent of incoming deltas).
+            if (selection != null && row >= selection[0] && row <= selection[2]) {
+                int from = row == selection[0] ? selection[1] : 0;
+                int to = row == selection[2] ? selection[3] : visibleColumns - 1;
+                if (to >= from) {
+                    graphics.fill(this.rowX[from], y, this.rowX[to + 1], y + cellHeight, SELECTION_COLOR);
+                }
+            }
+            // Text runs grouped by foreground colour; natural font widths avoid artificial gaps.
+            column = 0;
+            while (column < visibleColumns) {
+                int foreground = state.foregroundAt(column, row);
+                int runStart = column;
+                StringBuilder text = new StringBuilder();
+                while (column < visibleColumns && state.foregroundAt(column, row) == foreground) {
+                    int codepoint = state.codepointAt(column, row);
+                    if (codepoint <= 0 || codepoint == GpuScreenBuffer.SPACE) {
+                        text.append(' ');
+                    } else {
+                        text.append(glyph(codepoint));
+                    }
+                    column++;
+                }
+                if (!isBlank(text)) {
+                    graphics.drawString(this.font, text.toString(), this.rowX[runStart], y, foreground, false);
+                }
+            }
         }
         graphics.disableScissor();
-        if (state.busy()) {
-            String busyText = Component.translatable("gui.wasmtest.terminal.running").getString();
-            graphics.drawString(this.font, busyText, right - 8 - this.font.width(busyText), promptY, BUSY_COLOR, false);
+
+        if (state.cursorVisible() && cursorPixelX >= 0
+                && (System.currentTimeMillis() / 500L) % 2L == 0L) {
+            int py = gridTop + state.cursorY() * cellHeight;
+            graphics.fill(cursorPixelX, py, cursorPixelX + 1, py + cellHeight - 1, TITLE_COLOR);
         }
     }
 
-    private String buildPrompt(String rawCwd, int availableWidth) {
-        String cwd = rawCwd == null || rawCwd.isEmpty() ? "/" : rawCwd;
-        String suffix = " > ";
-        int maxPromptWidth = Math.max(40, availableWidth / 2);
-        if (this.font.width(cwd + suffix) <= maxPromptWidth) {
-            return cwd + suffix;
-        }
-        int ellipsisWidth = this.font.width("..." + suffix);
-        int budget = Math.max(12, maxPromptWidth - ellipsisWidth);
-        String tail = cwd;
-        while (tail.length() > 1 && this.font.width(tail) > budget) {
-            tail = tail.substring(1);
-        }
-        return "..." + tail + suffix;
-    }
-
-    private void rebuildWrapped(List<String> lines, int textWidth) {
-        List<WrappedLine> result = new ArrayList<>();
-        int width = Math.max(1, textWidth);
-        for (int sourceLine = 0; sourceLine < lines.size(); sourceLine++) {
-            String raw = lines.get(sourceLine);
-            int color = lineColor(raw);
-            if (raw.isEmpty()) {
-                result.add(new WrappedLine("", color, sourceLine));
-                continue;
-            }
-            int start = 0;
-            while (start < raw.length()) {
-                int end = start;
-                int lineWidth = 0;
-                while (end < raw.length()) {
-                    int charWidth = charWidth(raw.charAt(end));
-                    if (end > start && lineWidth + charWidth > width) {
-                        break;
-                    }
-                    lineWidth += charWidth;
-                    end++;
-                }
-                result.add(new WrappedLine(raw.substring(start, end), color, sourceLine));
-                start = end;
+    private static boolean isBlank(StringBuilder text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) != ' ') {
+                return false;
             }
         }
-        this.wrappedLines = result;
+        return true;
     }
 
-    private int charWidth(char c) {
-        if (c < 128) {
-            int cached = this.asciiWidths[c];
-            if (cached < 0) {
-                cached = this.font.width(String.valueOf(c));
-                this.asciiWidths[c] = cached;
+    private String glyph(int codepoint) {
+        if (codepoint >= 32 && codepoint < 128) {
+            String cached = this.asciiGlyphs[codepoint];
+            if (cached == null) {
+                cached = String.valueOf((char) codepoint);
+                this.asciiGlyphs[codepoint] = cached;
             }
             return cached;
         }
-        return this.font.width(String.valueOf(c));
+        if (!Character.isValidCodePoint(codepoint)
+                || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+            return " ";
+        }
+        return new String(Character.toChars(codepoint));
     }
 
-    private static int lineColor(String line) {
-        if (line.startsWith("> ")) {
-            return ECHO_COLOR;
+    private int glyphWidth(int codepoint) {
+        if (codepoint >= 32 && codepoint < 128) {
+            int cached = this.asciiWidths[codepoint];
+            if (cached == 0) {
+                cached = Math.max(1, this.font.width(String.valueOf((char) codepoint)));
+                this.asciiWidths[codepoint] = cached;
+            }
+            return cached;
         }
-        if (line.startsWith("[error]")) {
-            return ERROR_COLOR;
+        if (!Character.isValidCodePoint(codepoint)
+                || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+            return Math.max(1, this.font.width(" "));
         }
-        if (line.startsWith("[busy]")) {
-            return BUSY_COLOR;
-        }
-        if (line.startsWith("[editor]")) {
-            return EDITOR_COLOR;
-        }
-        return TEXT_COLOR;
+        return Math.max(1, this.font.width(new String(Character.toChars(codepoint))));
     }
 
     // ------------------------------------------------------------------
-    // Text selection and clipboard copy
+    // Selection (cell coordinates; survives incoming screen updates)
     // ------------------------------------------------------------------
 
-    private int[] orderedSelection() {
-        if (this.selectionAnchorLine < 0 || this.selectionEndLine < 0 || this.wrappedLines.isEmpty()) {
+    private int[] orderedSelection(int maxColumns, int maxRows) {
+        if (selectionAnchorCol < 0 || selectionAnchorRow < 0
+                || selectionEndCol < 0 || selectionEndRow < 0
+                || maxColumns <= 0 || maxRows <= 0) {
             return null;
         }
-        int line1 = this.selectionAnchorLine;
-        int char1 = this.selectionAnchorChar;
-        int line2 = this.selectionEndLine;
-        int char2 = this.selectionEndChar;
-        if (line1 > line2 || (line1 == line2 && char1 > char2)) {
-            int tmpLine = line1;
-            line1 = line2;
-            line2 = tmpLine;
-            int tmpChar = char1;
-            char1 = char2;
-            char2 = tmpChar;
+        int row1 = Math.max(0, Math.min(maxRows - 1, selectionAnchorRow));
+        int col1 = Math.max(0, Math.min(maxColumns - 1, selectionAnchorCol));
+        int row2 = Math.max(0, Math.min(maxRows - 1, selectionEndRow));
+        int col2 = Math.max(0, Math.min(maxColumns - 1, selectionEndCol));
+        if (row1 > row2 || (row1 == row2 && col1 > col2)) {
+            int tmpRow = row1;
+            row1 = row2;
+            row2 = tmpRow;
+            int tmpCol = col1;
+            col1 = col2;
+            col2 = tmpCol;
         }
-        line1 = Mth.clamp(line1, 0, this.wrappedLines.size() - 1);
-        line2 = Mth.clamp(line2, 0, this.wrappedLines.size() - 1);
-        char1 = Mth.clamp(char1, 0, this.wrappedLines.get(line1).text().length());
-        char2 = Mth.clamp(char2, 0, this.wrappedLines.get(line2).text().length());
-        if (line1 == line2 && char1 == char2) {
-            return null;
-        }
-        return new int[]{line1, char1, line2, char2};
+        return new int[]{row1, col1, row2, col2};
     }
 
     private void clearSelection() {
-        this.selectionAnchorLine = -1;
-        this.selectionAnchorChar = 0;
-        this.selectionEndLine = -1;
-        this.selectionEndChar = 0;
+        this.selectionAnchorCol = -1;
+        this.selectionAnchorRow = -1;
+        this.selectionEndCol = -1;
+        this.selectionEndRow = -1;
         this.draggingSelection = false;
     }
 
+    private int[] mouseToCell(double mouseX, double mouseY, boolean clamp) {
+        if (lastColumns <= 0 || lastRows <= 0) {
+            return null;
+        }
+        if (!clamp && mouseX < lastGridLeft) {
+            return null;
+        }
+        int row = (int) Math.floor((mouseY - lastGridTop) / (double) LINE_HEIGHT);
+        if (!clamp && (row < 0 || row >= lastRows)) {
+            return null;
+        }
+        row = Math.max(0, Math.min(lastRows - 1, row));
+        ClientTerminalState.State state = ClientTerminalState.get(this.casePos);
+        if (state.width() <= 0) {
+            return null;
+        }
+        double x = lastGridLeft;
+        int chosen = -1;
+        for (int col = 0; col < lastColumns; col++) {
+            int codepoint = state.codepointAt(col, row);
+            int width = glyphWidth(codepoint == 0 ? GpuScreenBuffer.SPACE : codepoint);
+            if (mouseX < x + width / 2.0D) {
+                chosen = col;
+                break;
+            }
+            x += width;
+        }
+        if (chosen < 0) {
+            if (!clamp && mouseX >= x) {
+                return null;
+            }
+            chosen = lastColumns - 1;
+        }
+        return new int[]{chosen, row};
+    }
+
     private String selectedText() {
-        int[] range = orderedSelection();
+        ClientTerminalState.State state = ClientTerminalState.get(this.casePos);
+        int[] range = orderedSelection(state.width(), state.height());
         if (range == null) {
             return "";
         }
-        StringBuilder builder = new StringBuilder();
-        for (int i = range[0]; i <= range[2] && i < this.wrappedLines.size(); i++) {
-            WrappedLine line = this.wrappedLines.get(i);
-            String text = line.text();
-            int from = i == range[0] ? range[1] : 0;
-            int to = i == range[2] ? range[3] : text.length();
-            from = Mth.clamp(from, 0, text.length());
-            to = Mth.clamp(to, 0, text.length());
-            if (from < to) {
-                builder.append(text, from, to);
-            }
-            if (i < range[2]) {
-                WrappedLine next = this.wrappedLines.get(Math.min(i + 1, this.wrappedLines.size() - 1));
-                if (next.sourceLine() != line.sourceLine()) {
-                    builder.append('\n');
+        StringBuilder result = new StringBuilder();
+        for (int row = range[0]; row <= range[2]; row++) {
+            int from = row == range[0] ? range[1] : 0;
+            int to = row == range[2] ? range[3] : state.width() - 1;
+            StringBuilder line = new StringBuilder();
+            for (int col = from; col <= to; col++) {
+                int codepoint = state.codepointAt(col, row);
+                if (codepoint == 0) {
+                    line.append(' ');
+                } else {
+                    line.appendCodePoint(codepoint);
                 }
             }
+            int end = line.length();
+            while (end > 0 && line.charAt(end - 1) == ' ') {
+                end--;
+            }
+            result.append(line, 0, end);
+            if (row < range[2]) {
+                result.append('\n');
+            }
         }
-        return builder.toString();
+        return result.toString();
     }
 
     private boolean copySelection() {
@@ -402,68 +417,6 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
             this.minecraft.keyboardHandler.setClipboard(text);
         }
         return true;
-    }
-
-    private boolean isInTranscript(double mouseX, double mouseY) {
-        if (this.lastVisibleCount <= 0) {
-            return false;
-        }
-        return mouseX >= this.lastTextLeft - 2 && mouseX <= this.lastTextRight + 2
-                && mouseY >= this.lastTextTop
-                && mouseY <= this.lastTextTop + this.lastVisibleCount * 10;
-    }
-
-    private int[] mouseToPosition(double mouseX, double mouseY, boolean clampToContent) {
-        if (this.wrappedLines.isEmpty() || this.lastVisibleCount <= 0) {
-            return null;
-        }
-        int first = this.lastListStart;
-        int last = Math.min(this.wrappedLines.size() - 1, this.lastListStart + this.lastVisibleCount - 1);
-        if (first > last) {
-            return null;
-        }
-        if (!clampToContent) {
-            if (mouseY < this.lastTextTop || mouseY >= this.lastTextTop + this.lastVisibleCount * 10.0D) {
-                return null;
-            }
-        }
-        int lineIndex;
-        if (mouseY < this.lastTextTop) {
-            lineIndex = first;
-        } else {
-            int offset = (int) ((mouseY - this.lastTextTop) / 10.0D);
-            lineIndex = this.lastListStart + offset;
-            if (lineIndex > last) {
-                if (!clampToContent) {
-                    return null;
-                }
-                lineIndex = last;
-            }
-        }
-        lineIndex = Mth.clamp(lineIndex, first, last);
-        WrappedLine line = this.wrappedLines.get(lineIndex);
-        int length = line.text().length();
-        int charIndex;
-        if (mouseX <= this.lastTextLeft) {
-            charIndex = 0;
-        } else if (mouseX >= this.lastTextRight) {
-            charIndex = length;
-        } else {
-            charIndex = charIndexAtX(line.text(), mouseX - this.lastTextLeft);
-        }
-        return new int[]{lineIndex, charIndex};
-    }
-
-    private int charIndexAtX(String text, double x) {
-        double width = 0.0D;
-        for (int i = 0; i < text.length(); i++) {
-            int charWidth = charWidth(text.charAt(i));
-            if (x < width + charWidth / 2.0D) {
-                return i;
-            }
-            width += charWidth;
-        }
-        return text.length();
     }
 
     // ------------------------------------------------------------------
@@ -521,8 +474,6 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
         this.codeBox.setCharacterLimit(EditorLimits.MAX_BYTES);
         this.codeBox.setValueListener(value -> {
             if (this.editorReadOnly) {
-                // MultiLineEditBox has no editable toggle; revert any attempted edit so
-                // binary info shown in the editor can never be saved over the file.
                 this.updatingCodeBox = true;
                 try {
                     this.codeBox.setValue(this.savedCode);
@@ -609,7 +560,6 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
             return;
         }
         if (this.editorReadOnly) {
-            // Binary files are displayed as read-only info; never overwrite them with text.
             this.editorStatus = Component.translatable("gui.wasmtest.editor.readonly_binary").getString();
             this.editorStatusOk = false;
             return;
@@ -673,7 +623,7 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
     }
 
     // ------------------------------------------------------------------
-    // Input handling
+    // Raw input handling
     // ------------------------------------------------------------------
 
     @Override
@@ -696,65 +646,26 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
             return true;
         }
         if (keyCode == GLFW.GLFW_KEY_C && hasControlDown()) {
-            copySelection();
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
-            submitInput();
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_BACKSPACE) {
-            if (this.cursor > 0 && !this.input.isEmpty()) {
-                this.input = this.input.substring(0, this.cursor - 1) + this.input.substring(this.cursor);
-                this.cursor--;
+            if (hasShiftDown()) {
+                copySelection();
+            } else {
+                ModNetwork.sendToServer(TerminalRawInputPacket.interrupt(this.menu.containerId));
             }
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_DELETE) {
-            if (this.cursor < this.input.length()) {
-                this.input = this.input.substring(0, this.cursor) + this.input.substring(this.cursor + 1);
-            }
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_LEFT) {
-            this.cursor = hasControlDown() ? 0 : Math.max(0, this.cursor - 1);
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_RIGHT) {
-            this.cursor = hasControlDown() ? this.input.length() : Math.min(this.input.length(), this.cursor + 1);
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_HOME) {
-            this.cursor = 0;
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_END) {
-            this.cursor = this.input.length();
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_UP) {
-            historyPrevious();
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_DOWN) {
-            historyNext();
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_PAGE_UP) {
-            this.scrollOffset = Math.min(this.maxScroll, this.scrollOffset + 8);
-            return true;
-        }
-        if (keyCode == GLFW.GLFW_KEY_PAGE_DOWN) {
-            this.scrollOffset = Math.max(0, this.scrollOffset - 8);
             return true;
         }
         if (keyCode == GLFW.GLFW_KEY_V && hasControlDown()) {
             if (this.minecraft != null) {
-                insertInput(this.minecraft.keyboardHandler.getClipboard());
+                ModNetwork.sendToServer(TerminalRawInputPacket.paste(
+                        this.menu.containerId, this.minecraft.keyboardHandler.getClipboard()));
             }
             return true;
         }
-        return super.keyPressed(keyCode, scanCode, modifiers);
+        if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+            return super.keyPressed(keyCode, scanCode, modifiers);
+        }
+        ModNetwork.sendToServer(TerminalRawInputPacket.keyDown(
+                this.menu.containerId, keyCode, scanCode, modifiers));
+        return true;
     }
 
     @Override
@@ -762,83 +673,12 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
         if (this.editorOpen) {
             return this.getFocused() != null && this.getFocused().charTyped(codePoint, modifiers);
         }
-        ClientTerminalState.State state = ClientTerminalState.get(this.casePos);
-        if (!state.powered()) {
-            return false;
-        }
         if (codePoint >= ' ' && codePoint != 127 && codePoint != 167) {
-            insertInput(String.valueOf(codePoint));
+            ModNetwork.sendToServer(TerminalRawInputPacket.charEvent(
+                    this.menu.containerId, (int) codePoint));
             return true;
         }
         return false;
-    }
-
-    private void insertInput(String text) {
-        if (text == null || text.isEmpty()) {
-            return;
-        }
-        String cleaned = text.replace("\r", "").replace("\n", " ").replace("\t", " ")
-                .replace("\u00a7", "").replaceAll("[\\x00-\\x1f\\x7f]", "");
-        if (cleaned.isEmpty()) {
-            return;
-        }
-        int room = MAX_INPUT_LENGTH - this.input.length();
-        if (room <= 0) {
-            return;
-        }
-        if (cleaned.length() > room) {
-            cleaned = cleaned.substring(0, room);
-        }
-        this.input = this.input.substring(0, this.cursor) + cleaned + this.input.substring(this.cursor);
-        this.cursor += cleaned.length();
-    }
-
-    private void submitInput() {
-        ClientTerminalState.State state = ClientTerminalState.get(this.casePos);
-        if (!state.powered()) {
-            return;
-        }
-        String line = this.input.trim();
-        if (!line.isEmpty()) {
-            this.history.add(line);
-            if (this.history.size() > MAX_HISTORY) {
-                this.history.remove(0);
-            }
-        }
-        this.historyIndex = -1;
-        this.historyDraft = "";
-        ModNetwork.sendToServer(new TerminalInputPacket(this.menu.containerId, this.input));
-        this.input = "";
-        this.cursor = 0;
-        this.scrollOffset = 0;
-    }
-
-    private void historyPrevious() {
-        if (this.history.isEmpty()) {
-            return;
-        }
-        if (this.historyIndex == -1) {
-            this.historyDraft = this.input;
-            this.historyIndex = this.history.size() - 1;
-        } else if (this.historyIndex > 0) {
-            this.historyIndex--;
-        }
-        this.input = this.history.get(this.historyIndex);
-        this.cursor = this.input.length();
-    }
-
-    private void historyNext() {
-        if (this.historyIndex == -1) {
-            return;
-        }
-        if (this.historyIndex < this.history.size() - 1) {
-            this.historyIndex++;
-            this.input = this.history.get(this.historyIndex);
-        } else {
-            this.historyIndex = -1;
-            this.input = this.historyDraft;
-        }
-        this.cursor = this.input.length();
     }
 
     @Override
@@ -847,13 +687,13 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
             return super.mouseClicked(mouseX, mouseY, button);
         }
         ClientTerminalState.State state = ClientTerminalState.get(this.casePos);
-        if (button == 0 && state.powered() && isInTranscript(mouseX, mouseY)) {
-            int[] position = mouseToPosition(mouseX, mouseY, false);
-            if (position != null) {
-                this.selectionAnchorLine = position[0];
-                this.selectionAnchorChar = position[1];
-                this.selectionEndLine = position[0];
-                this.selectionEndChar = position[1];
+        if (button == 0 && state.powered()) {
+            int[] cell = mouseToCell(mouseX, mouseY, false);
+            if (cell != null) {
+                this.selectionAnchorCol = cell[0];
+                this.selectionAnchorRow = cell[1];
+                this.selectionEndCol = cell[0];
+                this.selectionEndRow = cell[1];
                 this.draggingSelection = true;
                 return true;
             }
@@ -868,10 +708,10 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
             return super.mouseDragged(mouseX, mouseY, button, dragX, dragY);
         }
         if (this.draggingSelection && button == 0) {
-            int[] position = mouseToPosition(mouseX, mouseY, true);
-            if (position != null) {
-                this.selectionEndLine = position[0];
-                this.selectionEndChar = position[1];
+            int[] cell = mouseToCell(mouseX, mouseY, true);
+            if (cell != null) {
+                this.selectionEndCol = cell[0];
+                this.selectionEndRow = cell[1];
             }
             return true;
         }
@@ -884,10 +724,10 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
             return super.mouseReleased(mouseX, mouseY, button);
         }
         if (this.draggingSelection && button == 0) {
-            int[] position = mouseToPosition(mouseX, mouseY, true);
-            if (position != null) {
-                this.selectionEndLine = position[0];
-                this.selectionEndChar = position[1];
+            int[] cell = mouseToCell(mouseX, mouseY, true);
+            if (cell != null) {
+                this.selectionEndCol = cell[0];
+                this.selectionEndRow = cell[1];
             }
             this.draggingSelection = false;
             return true;
@@ -902,7 +742,8 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
                     .filter(child -> child.mouseScrolled(mouseX, mouseY, delta))
                     .isPresent();
         }
-        this.scrollOffset = Mth.clamp(this.scrollOffset + (int) Math.round(delta * 3.0D), 0, this.maxScroll);
+        ModNetwork.sendToServer(TerminalRawInputPacket.scroll(
+                this.menu.containerId, (int) Math.round(delta)));
         return true;
     }
 

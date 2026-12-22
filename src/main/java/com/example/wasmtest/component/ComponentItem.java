@@ -2,15 +2,22 @@ package com.example.wasmtest.component;
 
 import com.example.wasmtest.ServerLimits;
 import com.example.wasmtest.WasmComputersMod;
+import com.example.wasmtest.computer.FlashDriveMenu;
 import com.example.wasmtest.computer.HardwareInfo;
 import com.example.wasmtest.computer.MountedDrive;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResultHolder;
+import net.minecraft.world.SimpleMenuProvider;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.TooltipFlag;
 import net.minecraft.world.level.Level;
+import net.minecraftforge.network.NetworkHooks;
 
 import javax.annotation.Nullable;
 import java.util.List;
@@ -30,6 +37,25 @@ public class ComponentItem extends Item {
 
     public ComponentType getComponentType() {
         return type;
+    }
+
+    @Override
+    public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
+        if (type != ComponentType.FLASH_DRIVE) {
+            return InteractionResultHolder.pass(player.getItemInHand(hand));
+        }
+        if (level.isClientSide) {
+            return InteractionResultHolder.success(player.getItemInHand(hand));
+        }
+        if (player instanceof ServerPlayer serverPlayer) {
+            boolean offhand = hand == InteractionHand.OFF_HAND;
+            NetworkHooks.openScreen(serverPlayer,
+                    new SimpleMenuProvider(
+                            (containerId, inventory, p) -> new FlashDriveMenu(containerId, inventory, offhand),
+                            Component.translatable("gui.wasmtest.flash.title")),
+                    buffer -> buffer.writeBoolean(offhand));
+        }
+        return InteractionResultHolder.consume(player.getItemInHand(hand));
     }
 
     @Override

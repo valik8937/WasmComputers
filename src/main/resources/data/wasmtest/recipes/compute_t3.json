@@ -3,7 +3,7 @@
   "pattern": [
     "RAR",
     "DWD",
-    "RGR"
+    "RNR"
   ],
   "key": {
     "R": {
@@ -18,8 +18,8 @@
     "W": {
       "item": "wasmtest:silicon_wafer"
     },
-    "G": {
-      "item": "wasmtest:gold_plate"
+    "N": {
+      "item": "minecraft:gold_nugget"
     }
   },
   "result": {

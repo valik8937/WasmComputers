@@ -1,6 +1,7 @@
 package com.example.wasmtest.network;
 
 import com.example.wasmtest.computer.EditorLimits;
+import com.example.wasmtest.computer.VirtualFileSystem;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -109,6 +110,34 @@ class TransferLimitsTest {
         assertEquals(0, tracker.pendingCount());
 
         tracker.clearOwner(owner);
+        assertEquals(0, tracker.pendingCount());
+    }
+
+    @Test
+    void flashUploadTrackerAllowsFullFlashCapacityAndRejectsOversize() {
+        TransferTracker tracker = new TransferTracker(16, 2, VirtualFileSystem.FLASH_CAPACITY);
+        UUID owner = UUID.randomUUID();
+        UUID transfer = UUID.randomUUID();
+        int total = VirtualFileSystem.FLASH_CAPACITY;
+        int chunkCount = FlashDriveUploadPacket.chunkCount(total);
+        assertEquals(128, chunkCount);
+        byte[] payload = new byte[total];
+        long now = System.currentTimeMillis();
+        TransferTracker.Result result = null;
+        for (int i = 0; i < chunkCount; i++) {
+            result = tracker.accept(owner, 9, transfer, "0|/big.bin", i, chunkCount, total,
+                    FlashDriveUploadPacket.slice(payload, i), now);
+            if (i < chunkCount - 1) {
+                assertFalse(result.complete());
+            }
+        }
+        assertTrue(result != null && result.complete());
+        assertEquals(total, result.assembler().assemble().length);
+
+        // A single byte over the flash capacity is rejected before any buffer is kept.
+        byte[] oversize = new byte[VirtualFileSystem.FLASH_CAPACITY + 1];
+        assertThrows(IllegalArgumentException.class, () -> tracker.accept(owner, 9, UUID.randomUUID(),
+                "0|/too-big.bin", 0, 129, oversize.length, FlashDriveUploadPacket.slice(oversize, 0), now));
         assertEquals(0, tracker.pendingCount());
     }
 

@@ -1,5 +1,7 @@
 package com.example.wasmtest.network;
 
+import com.example.wasmtest.computer.EditorLimits;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -24,14 +26,20 @@ public final class TransferTracker {
 
     private final int maxPending;
     private final int maxPerOwner;
+    private final int maxBytes;
     private final Map<Key, Entry> pending = new LinkedHashMap<>();
 
     public TransferTracker(int maxPending, int maxPerOwner) {
-        if (maxPending < 1 || maxPerOwner < 1) {
+        this(maxPending, maxPerOwner, EditorLimits.MAX_BYTES);
+    }
+
+    public TransferTracker(int maxPending, int maxPerOwner, int maxBytes) {
+        if (maxPending < 1 || maxPerOwner < 1 || maxBytes <= 0) {
             throw new IllegalArgumentException("Transfer limits must be positive");
         }
         this.maxPending = maxPending;
         this.maxPerOwner = maxPerOwner;
+        this.maxBytes = maxBytes;
     }
 
     public synchronized Result accept(UUID owner, int containerId, UUID transferId, String label,
@@ -58,7 +66,7 @@ public final class TransferTracker {
                 }
             }
             ChunkedTransfer.Assembler assembler = new ChunkedTransfer.Assembler(label,
-                    chunkCount, totalBytes, ChunkedTransfer.Assembler.defaultExpiry(nowMillis));
+                    chunkCount, totalBytes, ChunkedTransfer.Assembler.defaultExpiry(nowMillis), maxBytes);
             entry = new Entry(label, assembler);
             pending.put(key, entry);
         } else {

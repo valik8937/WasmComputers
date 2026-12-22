@@ -1,7 +1,7 @@
 {
   "type": "minecraft:crafting_shaped",
   "pattern": [
-    "RGR",
+    "RNR",
     "QWQ",
     "RCR"
   ],
@@ -9,8 +9,8 @@
     "R": {
       "item": "minecraft:redstone"
     },
-    "G": {
-      "item": "wasmtest:gold_plate"
+    "N": {
+      "item": "minecraft:gold_nugget"
     },
     "Q": {
       "item": "minecraft:quartz"
