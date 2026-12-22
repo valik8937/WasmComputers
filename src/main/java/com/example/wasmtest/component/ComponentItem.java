@@ -41,7 +41,7 @@ public class ComponentItem extends Item {
 
     @Override
     public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
-        if (type != ComponentType.FLASH_DRIVE) {
+        if (type != ComponentType.FLASH_DRIVE && type != ComponentType.BIOS_FLASH_DRIVE) {
             return InteractionResultHolder.pass(player.getItemInHand(hand));
         }
         if (level.isClientSide) {

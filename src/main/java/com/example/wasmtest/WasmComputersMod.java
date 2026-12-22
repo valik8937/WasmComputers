@@ -111,6 +111,11 @@ public class WasmComputersMod {
             () -> IForgeMenuType.create((containerId, inventory, buffer) ->
                     new FlashDriveMenu(containerId, inventory, buffer.readBoolean())));
 
+    public static final RegistryObject<MenuType<FlashDriveMenu>> FLASH_DRIVE_SLOT_MENU = MENUS.register(
+            "flash_drive_slot",
+            () -> IForgeMenuType.create((containerId, inventory, buffer) ->
+                    new FlashDriveMenu(containerId, inventory, buffer.readBlockPos(), buffer.readVarInt())));
+
     // Dedicated creative tab for everything in this mod
     public static final RegistryObject<CreativeModeTab> MAIN_TAB = CREATIVE_TABS.register("main", () -> CreativeModeTab.builder()
             .title(Component.translatable("itemGroup." + MODID))
