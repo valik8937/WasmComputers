@@ -42,18 +42,23 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
     private static final int TITLE_COLOR = 0xFF7FE7F2;
     private static final int SELECTION_COLOR = 0x9950A0FF;
     private static final int LINE_HEIGHT = 10;
+    private static final int FRAME_MARGIN = 14;
+    private static final int FRAME_TOP = 10;
+    private static final int GRID_INSET_X = 8;
+    private static final int GRID_TOP_OFFSET = 21;
+    private static final int GRID_BOTTOM_INSET = 6;
 
     private final TerminalMenu menu;
     private final BlockPos casePos;
     private final String[] asciiGlyphs = new String[128];
+    private final int[] asciiWidths = new int[128];
+    private final int[] rowX = new int[GpuScreenBuffer.MAX_WIDTH + 1];
 
     // Last rendered cell-grid layout, used to map mouse coordinates to cells.
     private int lastGridLeft;
     private int lastGridTop;
     private int lastColumns;
     private int lastRows;
-    private int lastCellWidth = 6;
-    private int lastCellHeight = LINE_HEIGHT;
 
     private boolean draggingSelection;
     private int selectionAnchorCol = -1;
@@ -116,17 +121,16 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
         requestGridSize();
     }
 
-    private int cellWidth() {
+    private int nominalCellWidth() {
         return Math.max(4, this.font.width("M"));
     }
 
     private void requestGridSize() {
-        int cellWidth = cellWidth();
-        int gridLeft = 14 + 8;
-        int gridRight = this.width - 14 - 8;
-        int gridTop = 10 + 21;
-        int footerY = this.height - 10 - 16;
-        int gridBottom = footerY - 4;
+        int cellWidth = nominalCellWidth();
+        int gridLeft = FRAME_MARGIN + GRID_INSET_X;
+        int gridRight = this.width - FRAME_MARGIN - GRID_INSET_X;
+        int gridTop = FRAME_TOP + GRID_TOP_OFFSET;
+        int gridBottom = this.height - FRAME_TOP - GRID_BOTTOM_INSET;
         int columns = Math.max(GpuScreenBuffer.MIN_WIDTH, Math.min(GpuScreenBuffer.MAX_WIDTH,
                 Math.max(1, (gridRight - gridLeft) / Math.max(1, cellWidth))));
         int rows = Math.max(GpuScreenBuffer.MIN_HEIGHT, Math.min(GpuScreenBuffer.MAX_HEIGHT,
@@ -150,10 +154,10 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
     }
 
     private void drawTerminal(GuiGraphics graphics, ClientTerminalState.State state) {
-        int left = 14;
-        int top = 10;
-        int right = this.width - 14;
-        int bottom = this.height - 10;
+        int left = FRAME_MARGIN;
+        int top = FRAME_TOP;
+        int right = this.width - FRAME_MARGIN;
+        int bottom = this.height - FRAME_TOP;
         graphics.fill(left, top, right, bottom, BG_COLOR);
         graphics.fill(left, top, right, top + 1, BORDER_COLOR);
         graphics.fill(left, bottom - 1, right, bottom, BORDER_COLOR);
@@ -169,18 +173,6 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
         graphics.drawString(this.font, status, right - 8 - this.font.width(status), top + 4, statusColor, false);
         graphics.fill(left + 6, top + 15, right - 6, top + 16, SEPARATOR_COLOR);
 
-        // Footer
-        int footerY = bottom - 16;
-        graphics.fill(left + 6, footerY, right - 6, footerY + 1, SEPARATOR_COLOR);
-        String hint = Component.translatable("gui.wasmtest.terminal.footer").getString();
-        graphics.drawString(this.font, hint, left + 8, footerY + 5, DIM_COLOR, false);
-        String storage = state.capacityBytes() > 0
-                ? Component.translatable("gui.wasmtest.terminal.disk", state.usedBytes(), state.capacityBytes()).getString()
-                : Component.translatable("gui.wasmtest.terminal.no_storage").getString();
-        if (this.font.width(hint) + this.font.width(storage) + 20 < right - left) {
-            graphics.drawString(this.font, storage, right - 8 - this.font.width(storage), footerY + 5, DIM_COLOR, false);
-        }
-
         if (!state.powered()) {
             String off = Component.translatable("gui.wasmtest.terminal.off").getString();
             String offHint = Component.translatable("gui.wasmtest.terminal.off_hint").getString();
@@ -193,32 +185,41 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
             return;
         }
 
-        int gridLeft = left + 8;
-        int gridTop = top + 21;
-        int gridRight = right - 8;
-        int gridBottom = footerY - 4;
-        int cellWidth = cellWidth();
+        int gridLeft = FRAME_MARGIN + GRID_INSET_X;
+        int gridTop = FRAME_TOP + GRID_TOP_OFFSET;
+        int gridRight = this.width - FRAME_MARGIN - GRID_INSET_X;
+        int gridBottom = this.height - FRAME_TOP - GRID_BOTTOM_INSET;
         int cellHeight = LINE_HEIGHT;
+        int nominalWidth = nominalCellWidth();
         int columns = state.width();
         int rows = state.height();
-        int visibleColumns = Math.min(columns, Math.max(0, (gridRight - gridLeft) / Math.max(1, cellWidth)));
+        int visibleColumns = Math.min(columns, Math.max(0, (gridRight - gridLeft) / Math.max(1, nominalWidth)));
         int visibleRows = Math.min(rows, Math.max(0, (gridBottom - gridTop) / cellHeight));
         this.lastGridLeft = gridLeft;
         this.lastGridTop = gridTop;
         this.lastColumns = visibleColumns;
         this.lastRows = visibleRows;
-        this.lastCellWidth = cellWidth;
-        this.lastCellHeight = cellHeight;
         if (visibleColumns <= 0 || visibleRows <= 0) {
             return;
         }
 
         int[] selection = orderedSelection(visibleColumns, visibleRows);
-        graphics.enableScissor(gridLeft, gridTop, gridLeft + visibleColumns * cellWidth,
-                gridTop + visibleRows * cellHeight);
+        graphics.enableScissor(gridLeft, gridTop, gridRight, gridBottom);
+        int cursorPixelX = -1;
         for (int row = 0; row < visibleRows; row++) {
             int y = gridTop + row * cellHeight;
-            // Background runs.
+            int x = gridLeft;
+            for (int col = 0; col < visibleColumns; col++) {
+                this.rowX[col] = x;
+                int codepoint = state.codepointAt(col, row);
+                x += glyphWidth(codepoint == 0 ? GpuScreenBuffer.SPACE : codepoint);
+            }
+            this.rowX[visibleColumns] = x;
+            if (row == state.cursorY() && state.cursorX() >= 0
+                    && state.cursorX() < visibleColumns) {
+                cursorPixelX = this.rowX[state.cursorX()];
+            }
+            // Background runs sized by natural glyph widths.
             int column = 0;
             while (column < visibleColumns) {
                 int background = state.backgroundAt(column, row);
@@ -227,39 +228,52 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
                 while (column < visibleColumns && state.backgroundAt(column, row) == background) {
                     column++;
                 }
-                graphics.fill(gridLeft + runStart * cellWidth, y,
-                        gridLeft + column * cellWidth, y + cellHeight, background);
+                graphics.fill(this.rowX[runStart], y, this.rowX[column], y + cellHeight, background);
             }
             // Selection highlight (independent of incoming deltas).
             if (selection != null && row >= selection[0] && row <= selection[2]) {
                 int from = row == selection[0] ? selection[1] : 0;
                 int to = row == selection[2] ? selection[3] : visibleColumns - 1;
                 if (to >= from) {
-                    graphics.fill(gridLeft + from * cellWidth, y,
-                            gridLeft + (to + 1) * cellWidth, y + cellHeight, SELECTION_COLOR);
+                    graphics.fill(this.rowX[from], y, this.rowX[to + 1], y + cellHeight, SELECTION_COLOR);
                 }
             }
-            // Text.
-            for (int col = 0; col < visibleColumns; col++) {
-                int codepoint = state.codepointAt(col, row);
-                if (codepoint == 0 || codepoint == GpuScreenBuffer.SPACE) {
-                    continue;
+            // Text runs grouped by foreground colour; natural font widths avoid artificial gaps.
+            column = 0;
+            while (column < visibleColumns) {
+                int foreground = state.foregroundAt(column, row);
+                int runStart = column;
+                StringBuilder text = new StringBuilder();
+                while (column < visibleColumns && state.foregroundAt(column, row) == foreground) {
+                    int codepoint = state.codepointAt(column, row);
+                    if (codepoint <= 0 || codepoint == GpuScreenBuffer.SPACE) {
+                        text.append(' ');
+                    } else {
+                        text.append(glyph(codepoint));
+                    }
+                    column++;
                 }
-                graphics.drawString(this.font, glyph(codepoint),
-                        gridLeft + col * cellWidth, y, state.foregroundAt(col, row), false);
+                if (!isBlank(text)) {
+                    graphics.drawString(this.font, text.toString(), this.rowX[runStart], y, foreground, false);
+                }
             }
         }
         graphics.disableScissor();
 
-        if (state.cursorVisible() && (System.currentTimeMillis() / 500L) % 2L == 0L) {
-            int cursorX = state.cursorX();
-            int cursorY = state.cursorY();
-            if (cursorX >= 0 && cursorX < visibleColumns && cursorY >= 0 && cursorY < visibleRows) {
-                int px = gridLeft + cursorX * cellWidth;
-                int py = gridTop + cursorY * cellHeight;
-                graphics.fill(px, py, px + 1, py + cellHeight - 1, TITLE_COLOR);
+        if (state.cursorVisible() && cursorPixelX >= 0
+                && (System.currentTimeMillis() / 500L) % 2L == 0L) {
+            int py = gridTop + state.cursorY() * cellHeight;
+            graphics.fill(cursorPixelX, py, cursorPixelX + 1, py + cellHeight - 1, TITLE_COLOR);
+        }
+    }
+
+    private static boolean isBlank(StringBuilder text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) != ' ') {
+                return false;
             }
         }
+        return true;
     }
 
     private String glyph(int codepoint) {
@@ -276,6 +290,22 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
             return " ";
         }
         return new String(Character.toChars(codepoint));
+    }
+
+    private int glyphWidth(int codepoint) {
+        if (codepoint >= 32 && codepoint < 128) {
+            int cached = this.asciiWidths[codepoint];
+            if (cached == 0) {
+                cached = Math.max(1, this.font.width(String.valueOf((char) codepoint)));
+                this.asciiWidths[codepoint] = cached;
+            }
+            return cached;
+        }
+        if (!Character.isValidCodePoint(codepoint)
+                || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+            return Math.max(1, this.font.width(" "));
+        }
+        return Math.max(1, this.font.width(new String(Character.toChars(codepoint))));
     }
 
     // ------------------------------------------------------------------
@@ -312,19 +342,39 @@ public class TerminalScreen extends Screen implements MenuAccess<TerminalMenu> {
     }
 
     private int[] mouseToCell(double mouseX, double mouseY, boolean clamp) {
-        if (lastColumns <= 0 || lastRows <= 0 || lastCellWidth <= 0 || lastCellHeight <= 0) {
+        if (lastColumns <= 0 || lastRows <= 0) {
             return null;
         }
-        double relativeX = mouseX - lastGridLeft;
-        double relativeY = mouseY - lastGridTop;
-        int col = (int) Math.floor(relativeX / lastCellWidth);
-        int row = (int) Math.floor(relativeY / lastCellHeight);
-        if (!clamp && (col < 0 || col >= lastColumns || row < 0 || row >= lastRows)) {
+        if (!clamp && mouseX < lastGridLeft) {
             return null;
         }
-        col = Math.max(0, Math.min(lastColumns - 1, col));
+        int row = (int) Math.floor((mouseY - lastGridTop) / (double) LINE_HEIGHT);
+        if (!clamp && (row < 0 || row >= lastRows)) {
+            return null;
+        }
         row = Math.max(0, Math.min(lastRows - 1, row));
-        return new int[]{col, row};
+        ClientTerminalState.State state = ClientTerminalState.get(this.casePos);
+        if (state.width() <= 0) {
+            return null;
+        }
+        double x = lastGridLeft;
+        int chosen = -1;
+        for (int col = 0; col < lastColumns; col++) {
+            int codepoint = state.codepointAt(col, row);
+            int width = glyphWidth(codepoint == 0 ? GpuScreenBuffer.SPACE : codepoint);
+            if (mouseX < x + width / 2.0D) {
+                chosen = col;
+                break;
+            }
+            x += width;
+        }
+        if (chosen < 0) {
+            if (!clamp && mouseX >= x) {
+                return null;
+            }
+            chosen = lastColumns - 1;
+        }
+        return new int[]{chosen, row};
     }
 
     private String selectedText() {
